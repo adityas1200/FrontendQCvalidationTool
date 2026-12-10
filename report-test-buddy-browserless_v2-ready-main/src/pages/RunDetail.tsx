@@ -1,6 +1,9 @@
 import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
+import { isRtbAuth } from "@/lib/authMode";
+import { cancelRun, deleteRun, fetchRun, fetchRunDeletePreview, fetchRunResults } from "@/api/runs";
+import { ApiError } from "@/api/client";
 import { useParams, useNavigate, useSearchParams } from "react-router-dom";
 import { AppLayout } from "@/components/AppLayout";
 import { Card, CardContent } from "@/components/ui/card";
@@ -32,7 +35,33 @@ function formatRunDuration(startedAt?: string | null, finishedAt?: string | null
   ].filter(Boolean).join(" ");
 }
 
+function mapRtbResultRow(row: any) {
+  return {
+    ...row,
+    scenarios: row.scenario_id
+      ? {
+          id: row.scenario_id,
+          title: row.scenario_title,
+          type: row.scenario_type,
+          criticality: row.criticality,
+          report_id: row.report_id,
+          reports: row.report_id
+            ? {
+                id: row.report_id,
+                name: row.report_name,
+                workstream_id: row.workstream_id,
+                workstreams: row.workstream_id
+                  ? { id: row.workstream_id, name: row.workstream_name }
+                  : null,
+              }
+            : null,
+        }
+      : null,
+  };
+}
+
 export default function RunDetail() {
+  const rtb = isRtbAuth();
   const { id } = useParams();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -44,17 +73,36 @@ export default function RunDetail() {
   const [criticality, setCriticality] = useState("all");
 
   const { data: run } = useQuery({
-    queryKey: ["run", id],
-    queryFn: async () => (await supabase.from("runs").select("*").eq("id", id!).maybeSingle()).data,
+    queryKey: ["run", id, rtb],
+    queryFn: async () => {
+      if (rtb && id) return fetchRun(id);
+      return (await supabase.from("runs").select("*").eq("id", id!).maybeSingle()).data;
+    },
     refetchInterval: (q) => ((q.state.data as any)?.status === "running" ? 3000 : false),
     staleTime: 0,
     refetchOnMount: "always",
   });
   const isRunning = run?.status === "running";
   const { data: results, refetch } = useQuery({
-    queryKey: ["results", id],
-    queryFn: async () => (await fetchRunTestResults(id ? [id] : []))
-      .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)) || String(a.id).localeCompare(String(b.id))),
+    queryKey: ["results", id, rtb],
+    queryFn: async () => {
+      if (rtb && id) {
+        const res = await fetchRunResults(id, { include_payloads: true, limit: 2000 });
+        return res.items
+          .map(mapRtbResultRow)
+          .sort(
+            (a, b) =>
+              String(a.created_at).localeCompare(String(b.created_at)) ||
+              String(a.id).localeCompare(String(b.id)),
+          );
+      }
+      return (await fetchRunTestResults(id ? [id] : []))
+        .sort(
+          (a, b) =>
+            String(a.created_at).localeCompare(String(b.created_at)) ||
+            String(a.id).localeCompare(String(b.id)),
+        );
+    },
     refetchInterval: isRunning ? 3000 : false,
     staleTime: 0,
     refetchOnMount: "always",
@@ -63,7 +111,7 @@ export default function RunDetail() {
   // While a run is in progress, surface scenarios that haven't produced a result yet as "pending".
   const { data: scopeScenarios } = useQuery({
     queryKey: ["run-scope-scenarios", id, (run as any)?.scope_type, (run as any)?.scope_id],
-    enabled: !!(run as any)?.scope_id,
+    enabled: !rtb && !!(run as any)?.scope_id,
     queryFn: async () => {
       const r = run as any;
       if (r.scope_type === "report") {
@@ -123,7 +171,7 @@ export default function RunDetail() {
   );
   const { data: assertionSpecs } = useQuery({
     queryKey: ["run-assertion-specs", id, scenarioIds.join(",")],
-    enabled: scenarioIds.length > 0,
+    enabled: !rtb && scenarioIds.length > 0,
     queryFn: () => fetchRunAssertionSpecs(scenarioIds),
     staleTime: 0,
     refetchOnMount: "always",
@@ -188,14 +236,27 @@ export default function RunDetail() {
   );
   const reportOutcomes: Record<string, any> = storedSummary.reports || {};
   const failedReportIds = Object.keys(reportOutcomes).filter((rid) => reportOutcomes[rid]?.status === "error");
-  const { data: failedReportNames } = useQuery({
+  const failedReportNamesFromSummary = useMemo(() => {
+    if (!rtb) return null;
+    const reportsMap = storedSummary.reports || {};
+    return Object.fromEntries(
+      Object.entries(reportsMap).map(([rid, meta]: [string, any]) => [
+        rid,
+        meta?.name || rid.slice(0, 8),
+      ]),
+    );
+  }, [rtb, storedSummary.reports]);
+
+  const { data: failedReportNamesSb } = useQuery({
     queryKey: ["run-failed-report-names", id, failedReportIds.join(",")],
-    enabled: failedReportIds.length > 0,
+    enabled: !rtb && failedReportIds.length > 0,
     queryFn: async () => {
       const { data } = await supabase.from("reports").select("id, name").in("id", failedReportIds);
       return Object.fromEntries((data || []).map((r: any) => [r.id, r.name]));
     },
   });
+
+  const failedReportNames = rtb ? failedReportNamesFromSummary || {} : failedReportNamesSb;
 
   return (
     <AppLayout>
@@ -234,19 +295,28 @@ export default function RunDetail() {
                 size="sm"
                 onClick={async () => {
                   if (!confirm("Cancel this run?")) return;
-                  const curSummary = (run as any)?.summary || {};
-                  const { error } = await supabase
-                    .from("runs")
-                    .update({
-                      status: "cancelled",
-                      finished_at: new Date().toISOString(),
-                      summary: { ...curSummary, in_progress: false, cancelled: true },
-                    })
-                    .eq("id", id!);
-                  if (error) toast({ title: "Failed to cancel", description: error.message, variant: "destructive" });
-                  else {
+                  try {
+                    if (rtb) {
+                      await cancelRun(id!, "runs_ui");
+                    } else {
+                      const curSummary = (run as any)?.summary || {};
+                      const { error } = await supabase
+                        .from("runs")
+                        .update({
+                          status: "cancelled",
+                          finished_at: new Date().toISOString(),
+                          summary: { ...curSummary, in_progress: false, cancelled: true },
+                        })
+                        .eq("id", id!);
+                      if (error) throw error;
+                    }
                     toast({ title: "Run cancelled" });
                     queryClient.invalidateQueries({ queryKey: ["run", id] });
+                    queryClient.invalidateQueries({ queryKey: ["active-execution-locks"] });
+                  } catch (err: unknown) {
+                    const msg =
+                      err instanceof ApiError ? err.code : (err as Error)?.message || "Failed";
+                    toast({ title: "Failed to cancel", description: msg, variant: "destructive" });
                   }
                 }}
                 className="text-destructive border-destructive/40 hover:bg-destructive/10"
@@ -258,16 +328,47 @@ export default function RunDetail() {
                 variant="outline"
                 size="sm"
                 onClick={async () => {
-                  if (!confirm(`Delete run ${id?.slice(0, 8)} and all its results? This cannot be undone.`)) return;
-                  const { error } = await supabase.from("runs").delete().eq("id", id!);
-                  if (error) toast({ title: "Failed to delete run", description: error.message, variant: "destructive" });
-                  else {
+                  try {
+                    if (rtb) {
+                      const preview = await fetchRunDeletePreview(id!);
+                      const c = preview.result_counts;
+                      if (
+                        !confirm(
+                          `Delete run ${id?.slice(0, 8)}? ${c.total} results (${c.pass} pass / ${c.fail} fail / ${c.pending} pending). This cannot be undone.`,
+                        )
+                      ) {
+                        return;
+                      }
+                      if (!preview.can_delete) {
+                        toast({
+                          title: "Cannot delete",
+                          description: preview.blocking_reason || "run_active",
+                          variant: "destructive",
+                        });
+                        return;
+                      }
+                      await deleteRun(id!);
+                    } else {
+                      if (
+                        !confirm(
+                          `Delete run ${id?.slice(0, 8)} and all its results? This cannot be undone.`,
+                        )
+                      ) {
+                        return;
+                      }
+                      const { error } = await supabase.from("runs").delete().eq("id", id!);
+                      if (error) throw error;
+                    }
                     toast({ title: "Run deleted" });
                     queryClient.invalidateQueries({ queryKey: ["all-runs"] });
                     queryClient.invalidateQueries({ queryKey: ["run-meta"] });
                     queryClient.invalidateQueries({ queryKey: ["scenario-results"] });
                     queryClient.invalidateQueries({ queryKey: ["runs-report"] });
                     navigate("/runs");
+                  } catch (err: unknown) {
+                    const msg =
+                      err instanceof ApiError ? err.code : (err as Error)?.message || "Failed";
+                    toast({ title: "Failed to delete run", description: msg, variant: "destructive" });
                   }
                 }}
                 className="text-destructive border-destructive/40 hover:bg-destructive/10"

@@ -25,7 +25,8 @@ export async function runTracedHeadless(body: any, onSteps: (steps: HeadlessStep
     body,
   );
 
-  const prepared = timedBody(body, body.code);
+  // Prefer Browserless CDP isolated context (same login path as successful headed runs).
+  const prepared = timedBody({ ...body, prefer_cdp: body.prefer_cdp !== false }, body.code);
   if (!usesSelfHostedFunctions()) return runTimed(prepared);
 
   let created;
@@ -49,7 +50,7 @@ export async function runTracedHeadless(body: any, onSteps: (steps: HeadlessStep
     return polling;
   };
   const timer = setInterval(() => { void poll(); }, 1500);
-  try { return await runTimed({ ...body, code }); }
+  try { return await runTimed({ ...body, prefer_cdp: body.prefer_cdp !== false, code }); }
   finally {
     clearInterval(timer);
     await Promise.race([(async () => { await polling; await poll(); })(), new Promise(resolve => setTimeout(resolve, 5500))]);

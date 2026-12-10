@@ -3,6 +3,9 @@ import { Navigate, useNavigate } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { invokeFunction } from "@/lib/functions";
 import { useAuth } from "@/contexts/AuthContext";
+import { isRtbAuth } from "@/lib/authMode";
+import * as rtbAuth from "@/api/auth";
+import { ApiError } from "@/api/client";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -10,6 +13,9 @@ import { Label } from "@/components/ui/label";
 import { toast } from "sonner";
 
 function loginErrorMessage(error: unknown): string {
+  if (error instanceof ApiError) {
+    return error.code || "Sign in failed";
+  }
   const err = error as { message?: string; status?: number; statusCode?: number };
   const status = err?.status ?? err?.statusCode;
   const message = String(err?.message || "");
@@ -22,16 +28,22 @@ function loginErrorMessage(error: unknown): string {
 }
 
 export default function Auth() {
-  const { user, loading } = useAuth();
+  const { user, loading, refreshRoles } = useAuth();
   const nav = useNavigate();
+  const rtb = isRtbAuth();
+  const home = "/";
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [needsBootstrap, setNeedsBootstrap] = useState(false);
-  const [checkingBootstrap, setCheckingBootstrap] = useState(true);
+  const [checkingBootstrap, setCheckingBootstrap] = useState(!rtb);
 
   // Detect whether bootstrap is needed without surfacing bootstrap errors as sign-in failures.
   useEffect(() => {
+    if (rtb) {
+      setCheckingBootstrap(false);
+      return;
+    }
     (async () => {
       try {
         const { data, error } = await invokeFunction("bootstrap-admin", { probe: true });
@@ -48,15 +60,24 @@ export default function Auth() {
         setCheckingBootstrap(false);
       }
     })();
-  }, []);
+  }, [rtb]);
 
-  if (!loading && user) return <Navigate to="/" replace />;
+  if (!loading && user) return <Navigate to={home} replace />;
+
+  const showBootstrap = needsBootstrap && !rtb;
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
     try {
-      if (needsBootstrap) {
+      if (rtb) {
+        await rtbAuth.login(email, password);
+        await refreshRoles();
+        toast.success("Signed in");
+        nav(home, { replace: true });
+        return;
+      }
+      if (showBootstrap) {
         if (password.length < 12) throw new Error("Password must be at least 12 characters");
         const { error } = await invokeFunction("bootstrap-admin", { email, password });
         if (error) throw error;
@@ -65,7 +86,7 @@ export default function Auth() {
       const { error } = await supabase.auth.signInWithPassword({ email, password });
       if (error) throw error;
       toast.success("Signed in");
-      nav("/", { replace: true });
+      nav(home, { replace: true });
     } catch (err: any) {
       toast.error(loginErrorMessage(err));
     } finally {
@@ -78,11 +99,16 @@ export default function Auth() {
       <Card className="w-full max-w-md">
         <CardHeader>
           <CardTitle className="text-xl">
-            {needsBootstrap ? "Create initial admin" : "Sign in"}
+            {showBootstrap ? "Create initial admin" : "Sign in"}
           </CardTitle>
-          {needsBootstrap && (
+          {showBootstrap && (
             <p className="text-xs text-muted-foreground">
               No users exist yet. Choose an admin email and a strong password (min 12 chars).
+            </p>
+          )}
+          {rtb && (
+            <p className="text-xs text-muted-foreground">
+              RTB cookie auth (create admin with <code>python -m rtb_backend create-admin</code>).
             </p>
           )}
         </CardHeader>
@@ -108,12 +134,12 @@ export default function Auth() {
                   type="password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  minLength={needsBootstrap ? 12 : 1}
+                  minLength={showBootstrap ? 12 : 1}
                   required
                 />
               </div>
               <Button type="submit" disabled={busy} className="w-full">
-                {busy ? "Working…" : needsBootstrap ? "Create admin & sign in" : "Sign in"}
+                {busy ? "Working…" : showBootstrap ? "Create admin & sign in" : "Sign in"}
               </Button>
             </form>
           )}

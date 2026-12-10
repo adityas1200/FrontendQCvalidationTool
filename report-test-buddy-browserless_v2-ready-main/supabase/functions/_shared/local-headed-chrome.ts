@@ -24,7 +24,7 @@ export function headedFallbackHeadless(env: EnvLike = Deno.env): boolean {
   return headedFallbackHeadlessPolicy(env);
 }
 
-async function runWrappedOnPage(page: any, wrapped: string): Promise<any> {
+export async function runWrappedOnPage(page: any, wrapped: string): Promise<any> {
   const parseable = String(wrapped || "").replace(
     /^[ \t]*export\s+default\s+/m,
     "const __browserlessEntrypoint = ",
@@ -40,6 +40,7 @@ async function runWrappedOnPage(page: any, wrapped: string): Promise<any> {
 type PlaywrightModule = {
   chromium: {
     launch: (options: Record<string, unknown>) => Promise<any>;
+    connectOverCDP: (endpoint: string) => Promise<any>;
   };
 };
 
@@ -58,8 +59,13 @@ async function loadPlaywright(): Promise<PlaywrightModule> {
   return playwrightLoad;
 }
 
+/** Shared Playwright loader for headed Chrome and Browserless CDP. */
+export async function loadPlaywrightCore(): Promise<PlaywrightModule> {
+  return loadPlaywright();
+}
+
 /** Adapt Browserless-style screenshot({ encoding: 'base64' }) for Playwright Node. */
-function adaptPage(page: any): any {
+export function adaptPageForBrowserless(page: any): any {
   const originalScreenshot = page.screenshot.bind(page);
   page.screenshot = async (opts: Record<string, unknown> = {}) => {
     const encoding = opts.encoding;
@@ -212,7 +218,7 @@ export async function runOneShotLocalHeadedChrome(
       await activate.output();
     } catch { /* ignore */ }
 
-    const data = await runWrappedOnPage(adaptPage(page), opts.wrappedCode);
+    const data = await runWrappedOnPage(adaptPageForBrowserless(page), opts.wrappedCode);
     const screenshot_b64 = data?.screenshot || null;
     if (data && typeof data === "object") delete (data as any).screenshot;
     await logHeadedLaunch({ event: "script_done", ok: data?.ok !== false });

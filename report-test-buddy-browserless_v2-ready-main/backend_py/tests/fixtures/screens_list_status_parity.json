@@ -1,0 +1,20 @@
+{
+  "scenarios": [
+    { "id": "s1", "report_id": "r1" },
+    { "id": "s2", "report_id": "r1" },
+    { "id": "s3", "report_id": "r1" },
+    { "id": "s4", "report_id": "r2" },
+    { "id": "s5", "report_id": "r2" }
+  ],
+  "latest_status_by_scenario": {
+    "s1": "pass",
+    "s2": "fail",
+    "s3": null,
+    "s4": "browserless_timeout",
+    "s5": "partial_extraction"
+  },
+  "expected_rollup": {
+    "r1": { "pass": 1, "fail": 1, "pending": 1, "total": 3 },
+    "r2": { "pass": 0, "fail": 2, "pending": 0, "total": 2 }
+  }
+}

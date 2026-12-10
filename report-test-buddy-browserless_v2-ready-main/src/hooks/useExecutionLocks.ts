@@ -1,5 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
+import { fetchExecutionLocks } from "@/api/runs";
+import { isRtbAuth } from "@/lib/authMode";
 
 type ActiveRun = {
   id: string;
@@ -7,10 +9,26 @@ type ActiveRun = {
   scope_id: string | null;
 };
 
+/** Supabase and RTB both poll execution locks (RTB uses `/api/v1/execution-locks`). */
+export function executionLocksQueryEnabled(_rtb: boolean = isRtbAuth()): boolean {
+  return true;
+}
+
 export function useExecutionLocks() {
+  const rtb = isRtbAuth();
   const query = useQuery({
-    queryKey: ["active-execution-locks"],
+    queryKey: ["active-execution-locks", rtb],
+    enabled: executionLocksQueryEnabled(rtb),
     queryFn: async () => {
+      if (rtb) {
+        const payload = await fetchExecutionLocks();
+        return {
+          activeRuns: payload.activeRuns as ActiveRun[],
+          scenarioReport: new Map(Object.entries(payload.scenarioReport || {})),
+          reportWorkstream: new Map(Object.entries(payload.reportWorkstream || {})),
+        };
+      }
+
       const { data: runs, error: runsError } = await supabase
         .from("runs")
         .select("id, scope_type, scope_id")

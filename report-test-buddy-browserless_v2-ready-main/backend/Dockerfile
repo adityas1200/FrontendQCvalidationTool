@@ -38,14 +38,26 @@ COPY backend/docker-entrypoint.sh ./docker-entrypoint.sh
 # Strip Windows CRLF line endings (prevents "exec ./docker-entrypoint.sh: no such file or directory")
 RUN sed -i 's/\r$//' ./docker-entrypoint.sh && chmod +x ./docker-entrypoint.sh
 
+# AWS RDS CA bundle for DB_BACKEND=rds (verify TLS; never rejectUnauthorized:false).
+# Uses bake-time HTTP(S)_PROXY build-args on corporate VDI.
+RUN mkdir -p /app/certs \
+    && curl -fsSL \
+      "https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem" \
+      -o /app/certs/global-bundle.pem \
+    && test -s /app/certs/global-bundle.pem
+ENV RDS_CA_BUNDLE=/app/certs/global-bundle.pem
+
 # Pre-cache all function deps at build time (includes playwright-core for Solo headed).
 # --unsafely-ignore-certificate-errors: Bayer SSL inspection breaks Deno's Mozilla CA store.
 # Runtime has no outbound DNS for esm.sh on many corp/Docker Desktop setups, so cache MUST succeed.
+# Deno 1.46.3 expects boolean nodeModulesDir (not "auto") and has no dep-style
+# `deno install`. Normalize config, then cache all function modules
+# (includes npm:postgres via functions/_shared/pg.ts).
 RUN set -e; \
-    deno install --node-modules-dir=auto --unsafely-ignore-certificate-errors; \
+    sed -i 's/"nodeModulesDir": "auto"/"nodeModulesDir": true/' deno.json; \
     FILES=$(find functions -name '*.ts' ! -name '*.test.ts' | sort); \
     echo "Caching $(echo $FILES | wc -w) files in one resolution..."; \
-    deno cache --lock=deno.lock --unsafely-ignore-certificate-errors --no-check $FILES server.ts
+    deno cache --unsafely-ignore-certificate-errors --no-check $FILES server.ts
 
 EXPOSE 8000
 ENV PORT=8000

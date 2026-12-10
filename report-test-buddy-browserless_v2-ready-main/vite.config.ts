@@ -3,6 +3,7 @@ import react from "@vitejs/plugin-react-swc";
 import path from "path";
 
 const backendTarget = process.env.LOCAL_BACKEND_URL || "http://localhost:8000";
+const pythonApiTarget = process.env.VITE_PYTHON_API_URL || "http://127.0.0.1:8100";
 const devPort = Number(process.env.VITE_DEV_PORT || 8080);
 
 // Bind HMR to loopback. host 0.0.0.0 makes Vite advertise a VDI/LAN IP; that
@@ -37,6 +38,11 @@ export default defineConfig(() => ({
         changeOrigin: true,
         timeout: 900_000,
         proxyTimeout: 900_000,
+      },
+      // Python FastAPI (cookie auth + /api/v1/*). Used when VITE_AUTH_MODE=rtb.
+      "/api": {
+        target: pythonApiTarget,
+        changeOrigin: true,
       },
     },
   },

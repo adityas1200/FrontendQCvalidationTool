@@ -1,12 +1,14 @@
 // Deno tests without remote imports (corp proxy breaks deno.land TLS).
 import {
   clearAuthSession,
+  cookiesLookExpired,
   extractionLooksUnusable,
   ioErrorCategory,
   loadAuthSession,
   pathnameOnly,
   sanitizeErrorMessage,
   saveAuthSession,
+  sessionLooksCold,
   shouldClearAuthSession,
   shouldRetryAuthSessionFresh,
   shouldSaveAuthSession,
@@ -155,4 +157,39 @@ Deno.test("K: wrap source captures after throw", async () => {
   assert(wrap.includes("captureStorageState"));
   assert(wrap.includes("__authSessionCaptureAttempted"));
   assert(wrap.includes("ok: false"));
+});
+
+Deno.test("K2: wrap protects restored sessions from PCC cookie wipe", async () => {
+  const { wrapCodeWithAuthSession } = await import("./auth-session-wrap.ts");
+  const withSession = wrapCodeWithAuthSession(
+    "export default async ({ page }) => ({ ok: true });",
+    { cookies: [{ name: "iSession", value: "x", domain: "mstr-prod.bayer.com", path: "/" }], origins: [] },
+  );
+  assert(withSession.includes("var __freshSession = false;"));
+  assert(withSession.includes("browserContext.clearCookies = async () => {}"));
+  assert(withSession.includes("if (__hasPersistedCookies) { try { await restoreCookies(); } catch {} }"));
+  const fresh = wrapCodeWithAuthSession(
+    "export default async ({ page }) => ({ ok: true });",
+    null,
+  );
+  assert(!fresh.includes("var __freshSession = false;"));
+});
+
+Deno.test("L: sessionLooksCold treats missing, expired cookies, and loginPage as cold", () => {
+  assert(sessionLooksCold(null));
+  assert(sessionLooksCold({ cookies: [], origins: [] }));
+  assert(cookiesLookExpired({
+    cookies: [{ name: "x", value: "y", expires: 1 }],
+  }));
+  assert(sessionLooksCold({
+    cookies: [{ name: "x", value: "y", expires: 1 }],
+  }));
+  const future = Math.floor(Date.now() / 1000) + 3600;
+  assertFalse(sessionLooksCold({
+    cookies: [{ name: "x", value: "y", expires: future }],
+  }));
+  assert(sessionLooksCold(
+    { cookies: [{ name: "x", value: "y", expires: future }] },
+    { extracted: { ok: false, url: "https://mstr.example/auth/login" } },
+  ));
 });

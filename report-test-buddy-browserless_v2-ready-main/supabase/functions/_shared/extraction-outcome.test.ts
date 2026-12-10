@@ -80,4 +80,9 @@ Deno.test("auth reason codes", () => {
     "stayed_on_login_page",
   );
   assertEquals(classifyAuthFailureReason("account locked"), "account_locked_or_expired");
+  assertEquals(classifyAuthFailureReason("SIGNIN_TIMEOUT: hung on Preprod"), "signin_timeout");
+  assertEquals(
+    classifyAuthFailureReason("LOGIN_FAILED: sign-in completion not confirmed within 15000ms"),
+    "signin_timeout",
+  );
 });

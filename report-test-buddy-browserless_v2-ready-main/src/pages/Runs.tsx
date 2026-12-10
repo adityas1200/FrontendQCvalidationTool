@@ -1,6 +1,10 @@
 import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
+import { isRtbAuth } from "@/lib/authMode";
+import { cancelRun, deleteRun as deleteRunApi, fetchRunDeletePreview, fetchRuns, type RunRow } from "@/api/runs";
+import { ApiError } from "@/api/client";
+import { fetchScreensTree } from "@/api/screens";
 import { AppLayout } from "@/components/AppLayout";
 import { Card, CardContent } from "@/components/ui/card";
 import { Link, useSearchParams } from "react-router-dom";
@@ -13,7 +17,18 @@ import { toast } from "@/hooks/use-toast";
 import { fetchRunAssertionSpecs, fetchRunTestResults } from "@/lib/runTestResults";
 import { deriveRunResults, matchesRunOutcome, presentedRunStatus } from "@/lib/runPresentation";
 
+function countsFromApiRun(run: RunRow) {
+  const c = run.result_counts;
+  return {
+    pass: c?.pass ?? 0,
+    fail: c?.fail ?? 0,
+    pending: c?.pending ?? 0,
+    total: c?.total ?? 0,
+  };
+}
+
 export default function Runs() {
+  const rtb = isRtbAuth();
   const queryClient = useQueryClient();
   const [params, setParams] = useSearchParams();
   const status = params.get("status");
@@ -23,22 +38,35 @@ export default function Runs() {
 
   const { data: workstreams } = useQuery({
     queryKey: ["ws-list"],
+    enabled: !rtb,
     queryFn: async () => (await supabase.from("workstreams").select("id, name")).data ?? [],
   });
   const { data: reports } = useQuery({
     queryKey: ["reports-list"],
+    enabled: !rtb,
     queryFn: async () =>
       (await supabase.from("reports").select("id, name, workstream_id")).data ?? [],
   });
   const { data: scenarios } = useQuery({
     queryKey: ["run-count-scenarios"],
+    enabled: !rtb,
     queryFn: async () =>
       (await supabase.from("scenarios").select("id, report_id, deferred")).data ?? [],
   });
 
+  const { data: screensTree } = useQuery({
+    queryKey: ["screens-tree-runs"],
+    enabled: rtb,
+    queryFn: () => fetchScreensTree({ limit: 2000 }),
+  });
+
   const { data: runs, error: runsError, isPending: runsLoading, refetch: refetchRuns } = useQuery({
-    queryKey: ["all-runs"],
+    queryKey: ["all-runs", rtb],
     queryFn: async () => {
+      if (rtb) {
+        const res = await fetchRuns({ limit: 200 });
+        return res.items;
+      }
       const { data, error } = await supabase.from("runs").select("*").order("started_at", { ascending: false }).limit(200);
       if (error) throw error;
       return data ?? [];
@@ -49,10 +77,49 @@ export default function Runs() {
     refetchOnMount: "always",
   });
 
+  const rtbRunMeta = useMemo(() => {
+    if (!rtb || !runs?.length) return {};
+    const screens = screensTree?.screens || [];
+    const wsList = screensTree?.workstreams || [];
+    const screenById = new Map(screens.map((s) => [s.id, s]));
+    const wsById = new Map(wsList.map((w) => [w.id, w]));
+    const map: Record<string, {
+      ws: Set<string>;
+      reports: Set<string>;
+      labels: Set<string>;
+    }> = {};
+    for (const run of runs as RunRow[]) {
+      const m = (map[run.id] ||= { ws: new Set(), reports: new Set(), labels: new Set() });
+      if (run.scope_type === "workstream" && run.scope_id) {
+        m.ws.add(run.scope_id);
+        const name = wsById.get(run.scope_id)?.name;
+        if (name) m.labels.add(name.toLowerCase());
+      } else if (run.scope_type === "report" && run.scope_id) {
+        m.reports.add(run.scope_id);
+        const rep = screenById.get(run.scope_id);
+        if (rep?.workstream_id) m.ws.add(rep.workstream_id);
+        const wsName = rep?.workstream_name || wsById.get(rep?.workstream_id || "")?.name || "";
+        if (rep?.name) m.labels.add(`${wsName} / ${rep.name}`.toLowerCase());
+      }
+    }
+    return map;
+  }, [rtb, runs, screensTree]);
+
+  const wsOptions = rtb
+    ? screensTree?.workstreams ?? []
+    : workstreams ?? [];
+  const reportOptions = rtb
+    ? (screensTree?.screens || []).map((s) => ({
+        id: s.id,
+        name: s.name,
+        workstream_id: s.workstream_id,
+      }))
+    : reports ?? [];
+
   // Build run_id → set of {workstream_id, report_id, report_name, ws_name} from test_results
-  const { data: runMeta, isPending: resultsLoading, error: resultsError } = useQuery({
+  const { data: runMetaSb, isPending: resultsLoading, error: resultsError } = useQuery({
     queryKey: ["run-meta", (runs || []).map((run) => run.id)],
-    enabled: !!runs?.length,
+    enabled: !rtb && !!runs?.length,
     staleTime: 0,
     refetchOnMount: "always",
     refetchInterval: (runs || []).some((run: any) => run.status === "running") ? 3000 : false,
@@ -88,7 +155,12 @@ export default function Runs() {
     },
   });
 
+  const runMeta = rtb ? rtbRunMeta : runMetaSb;
+  const resultsLoadingDisplay = rtb ? false : resultsLoading;
+  const resultsErrorDisplay = rtb ? null : resultsError;
+
   const caseCounts = (run: any) => {
+    if (rtb) return countsFromApiRun(run as RunRow);
     const m = runMeta?.[run.id];
     const caseStatus = new Map<string, "pass" | "fail" | "pending">();
     for (const [scenarioId, statuses] of m?.cases || []) {
@@ -132,7 +204,7 @@ export default function Runs() {
       for (const lbl of m?.labels || []) if (lbl.includes(q)) return true;
       return false;
     });
-  }, [runs, runMeta, reports, scenarios, status, wsId, reportId, search]);
+  }, [runs, runMeta, reportOptions, scenarios, status, wsId, reportId, search, rtb]);
 
   const setStatus = (s: string | null) => {
     const next = new URLSearchParams(params);
@@ -144,19 +216,34 @@ export default function Runs() {
   const deleteRun = async (runId: string, e?: React.MouseEvent) => {
     e?.preventDefault();
     e?.stopPropagation();
-    if (!confirm(`Delete run ${runId.slice(0, 8)} and all its results? This cannot be undone.`)) return;
-    const { error } = await supabase.from("runs").delete().eq("id", runId);
-    if (error) toast({ title: "Failed to delete run", description: error.message, variant: "destructive" });
-    else {
+    try {
+      if (rtb) {
+        const preview = await fetchRunDeletePreview(runId);
+        const c = preview.result_counts;
+        const msg = `Delete run ${runId.slice(0, 8)}? ${c.total} results (${c.pass} pass / ${c.fail} fail / ${c.pending} pending). This cannot be undone.`;
+        if (!confirm(msg)) return;
+        if (!preview.can_delete) {
+          toast({ title: "Cannot delete", description: preview.blocking_reason || "run_active", variant: "destructive" });
+          return;
+        }
+        await deleteRunApi(runId);
+      } else {
+        if (!confirm(`Delete run ${runId.slice(0, 8)} and all its results? This cannot be undone.`)) return;
+        const { error } = await supabase.from("runs").delete().eq("id", runId);
+        if (error) throw error;
+      }
       toast({ title: "Run deleted" });
       queryClient.invalidateQueries({ queryKey: ["all-runs"] });
       queryClient.invalidateQueries({ queryKey: ["run-meta"] });
       queryClient.invalidateQueries({ queryKey: ["scenario-results"] });
       queryClient.invalidateQueries({ queryKey: ["runs-report"] });
+    } catch (err: unknown) {
+      const msg = err instanceof ApiError ? err.code : (err as Error)?.message || "Failed";
+      toast({ title: "Failed to delete run", description: msg, variant: "destructive" });
     }
   };
 
-  const filteredReports = (reports || []).filter((r: any) => wsId === "all" || r.workstream_id === wsId);
+  const filteredReports = reportOptions.filter((r: any) => wsId === "all" || r.workstream_id === wsId);
 
   return (
     <AppLayout>
@@ -179,7 +266,7 @@ export default function Runs() {
             <SelectTrigger className="w-48"><SelectValue /></SelectTrigger>
             <SelectContent>
               <SelectItem value="all">All reports</SelectItem>
-              {(workstreams || []).map((w: any) => (
+              {wsOptions.map((w: any) => (
                 <SelectItem key={w.id} value={w.id}>{w.name}</SelectItem>
               ))}
             </SelectContent>
@@ -208,7 +295,7 @@ export default function Runs() {
         <Card>
           <CardContent className="space-y-1 overflow-x-auto p-0">
             {runsError && <div role="alert" className="flex items-center gap-3 p-3 text-sm text-destructive">Unable to load runs.<Button variant="outline" size="sm" onClick={() => refetchRuns()}>Retry</Button></div>}
-            {resultsError && <div role="alert" className="p-3 text-sm text-destructive">Unable to load run results. Please refresh to try again.</div>}
+            {resultsErrorDisplay && <div role="alert" className="p-3 text-sm text-destructive">Unable to load run results. Please refresh to try again.</div>}
             <div className="grid min-w-[850px] grid-cols-[90px_minmax(180px,1fr)_90px_140px_190px_110px_28px] items-center gap-3 rounded-t-xl border-b bg-slate-100 px-3 py-3 text-xs font-bold text-slate-600 dark:bg-slate-800 dark:text-slate-200">
               <span>Run ID</span>
               <span>Description</span>
@@ -221,8 +308,8 @@ export default function Runs() {
             {filtered.map((r: any) => {
               const m = runMeta?.[r.id];
               const counts = caseCounts(r);
-              const reportsById = new Map((reports || []).map((x: any) => [x.id, x]));
-              const wsById = new Map((workstreams || []).map((x: any) => [x.id, x]));
+              const reportsById = new Map(reportOptions.map((x: any) => [x.id, x]));
+              const wsById = new Map(wsOptions.map((x: any) => [x.id, x]));
               let labels = Array.from(m?.labels || []).slice(0, 2).join(", ");
               if (!labels && r.scope_type === "report") {
                 const rep: any = reportsById.get(r.scope_id);
@@ -246,41 +333,50 @@ export default function Runs() {
                   </span>
                   <span className="text-xs whitespace-nowrap flex items-center gap-1">
                     <span className="text-emerald-600 dark:text-emerald-400 font-medium">
-                      {resultsLoading || resultsError ? "—" : counts.pass}✓
+                      {resultsLoadingDisplay || resultsErrorDisplay ? "—" : counts.pass}✓
                     </span>
                     <span className="text-muted-foreground">/</span>
                     <span className="text-destructive font-medium">
-                      {resultsLoading || resultsError ? "—" : counts.fail}✗
+                      {resultsLoadingDisplay || resultsErrorDisplay ? "—" : counts.fail}✗
                     </span>
                   </span>
                   <span className="text-xs text-muted-foreground whitespace-nowrap">{r.trigger_source}</span>
                   <span className="text-xs text-muted-foreground whitespace-nowrap">
                     {new Date(r.started_at!).toLocaleString()}
                   </span>
-                  <StatusChip status={resultsLoading || resultsError ? "pending" : presentedRunStatus(r, counts)} />
+                  <StatusChip status={resultsLoadingDisplay || resultsErrorDisplay ? "pending" : presentedRunStatus(r, counts)} />
                   {r.status === "running" ? (
                     <button
+                      title="Cancel run"
+                      className="text-destructive hover:text-destructive/80 disabled:opacity-40"
                       onClick={async (e) => {
                         e.preventDefault();
                         e.stopPropagation();
                         if (!confirm(`Cancel run ${r.id.slice(0, 8)}?`)) return;
-                        const curSummary = (r.summary as any) || {};
-                        const { error } = await supabase
-                          .from("runs")
-                          .update({
-                            status: "cancelled",
-                            finished_at: new Date().toISOString(),
-                            summary: { ...curSummary, in_progress: false, cancelled: true },
-                          })
-                          .eq("id", r.id);
-                        if (error) toast({ title: "Failed to cancel", description: error.message, variant: "destructive" });
-                        else {
+                        try {
+                          if (rtb) {
+                            await cancelRun(r.id, "runs_ui");
+                          } else {
+                            const curSummary = (r.summary as any) || {};
+                            const { error } = await supabase
+                              .from("runs")
+                              .update({
+                                status: "cancelled",
+                                finished_at: new Date().toISOString(),
+                                summary: { ...curSummary, in_progress: false, cancelled: true },
+                              })
+                              .eq("id", r.id);
+                            if (error) throw error;
+                          }
                           toast({ title: "Run cancelled" });
                           queryClient.invalidateQueries({ queryKey: ["all-runs"] });
+                          queryClient.invalidateQueries({ queryKey: ["active-execution-locks"] });
+                        } catch (err: unknown) {
+                          const msg =
+                            err instanceof ApiError ? err.code : (err as Error)?.message || "Failed";
+                          toast({ title: "Failed to cancel", description: msg, variant: "destructive" });
                         }
                       }}
-                      title="Cancel run"
-                      className="text-destructive hover:text-destructive/80"
                     >
                       <XCircle className="h-4 w-4" />
                     </button>
@@ -288,7 +384,7 @@ export default function Runs() {
                     <button
                       onClick={(e) => deleteRun(r.id, e)}
                       title="Delete run"
-                      className="text-muted-foreground hover:text-destructive"
+                      className="text-muted-foreground hover:text-destructive disabled:opacity-40"
                     >
                       <Trash2 className="h-4 w-4" />
                     </button>

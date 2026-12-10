@@ -2,6 +2,7 @@
   "nodeModulesDir": "auto",
   "imports": {
     "playwright-core": "npm:playwright-core@1.47.0",
-    "acorn": "npm:acorn@8.15.0"
+    "acorn": "npm:acorn@8.15.0",
+    "postgres": "npm:postgres@3.4.5"
   }
 }

@@ -2,6 +2,13 @@ import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
+import { isRtbAuth } from "@/lib/authMode";
+import {
+  deferScenario,
+  fetchTestsStatusHistory,
+  saveTestResultAnalysis,
+} from "@/api/testsStatus";
+import { ApiError } from "@/api/client";
 import { invokeFunction } from "@/lib/functions";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -13,6 +20,8 @@ import { fetchCanonicalScript } from "@/lib/canonicalScript";
 import { ChevronDown, ChevronRight, Wrench, Pencil, Clock, Save, History, Play } from "lucide-react";
 import { toast } from "sonner";
 import { useExecutionLocks } from "@/hooks/useExecutionLocks";
+
+const NOT_MIGRATED = "Not migrated yet";
 
 type Props = {
   scenarioId: string;
@@ -46,6 +55,7 @@ export function ScenarioResultCard({
   rightSlot,
   onChanged,
 }: Props) {
+  const rtb = isRtbAuth();
   const [open, setOpen] = useState(defaultOpen);
   const [runningComboId, setRunningComboId] = useState<string | null>(null);
   const queryClient = useQueryClient();
@@ -74,7 +84,7 @@ export function ScenarioResultCard({
           }] : []));
   const { data: scriptInfo, isLoading: scriptInfoLoading } = useQuery({
     queryKey: ["scenario-script-tolerance", scenarioId],
-    enabled: true,
+    enabled: !rtb,
     queryFn: async () =>
       (await fetchCanonicalScript(scenarioId, "assertion_spec")).data,
     staleTime: 0,
@@ -129,29 +139,45 @@ export function ScenarioResultCard({
   };
 
   const defer = async () => {
-    await supabase.from("scenarios").update({ deferred: true }).eq("id", scenarioId);
-    await supabase.from("note_memory").insert({
-      scenario_id: scenarioId,
-      signature: "ignore_future",
-      decision: "ignore_future",
-      reason: "Deferred from results view",
-      weight: 2,
-    });
-    toast.success("Deferred — agent will skip in future runs");
-    onChanged?.();
+    try {
+      if (rtb) {
+        await deferScenario(scenarioId, true);
+      } else {
+        await supabase.from("scenarios").update({ deferred: true }).eq("id", scenarioId);
+        await supabase.from("note_memory").insert({
+          scenario_id: scenarioId,
+          signature: "ignore_future",
+          decision: "ignore_future",
+          reason: "Deferred from results view",
+          weight: 2,
+        });
+      }
+      toast.success("Deferred — agent will skip in future runs");
+      onChanged?.();
+    } catch (e: unknown) {
+      toast.error(e instanceof ApiError ? e.code : (e as Error)?.message || "Defer failed");
+    }
   };
 
   const saveRca = async (trId: string, body: string) => {
     if (!body.trim()) return;
-    await supabase.from("test_results").update({ analysis: body }).eq("id", trId);
-    await supabase.from("operator_notes").insert({
-      test_result_id: trId,
-      scenario_id: scenarioId,
-      note_type: "rca_update",
-      body,
-    });
-    toast.success("RCA updated");
-    onChanged?.();
+    try {
+      if (rtb) {
+        await saveTestResultAnalysis(trId, body, true);
+      } else {
+        await supabase.from("test_results").update({ analysis: body }).eq("id", trId);
+        await supabase.from("operator_notes").insert({
+          test_result_id: trId,
+          scenario_id: scenarioId,
+          note_type: "rca_update",
+          body,
+        });
+      }
+      toast.success("RCA updated");
+      onChanged?.();
+    } catch (e: unknown) {
+      toast.error(e instanceof ApiError ? e.code : (e as Error)?.message || "Save failed");
+    }
   };
 
   const runScenarioCombo = async (comboId?: string | null) => {
@@ -215,9 +241,9 @@ export function ScenarioResultCard({
         <Button
           size="sm"
           variant="outline"
-          disabled={runningComboId !== null || scenarioRunning}
+          disabled={rtb || runningComboId !== null || scenarioRunning}
           onClick={() => void runScenarioCombo(null)}
-          title="Run every configured filter combination for this scenario"
+          title={rtb ? NOT_MIGRATED : "Run every configured filter combination for this scenario"}
         >
           <Play className="h-3 w-3 mr-1" />
           {scenarioRunning
@@ -231,10 +257,10 @@ export function ScenarioResultCard({
       {open && (
         <div className="border-t border-border bg-secondary/20 p-3 space-y-3 text-xs">
           {!l && <div className="text-muted-foreground">No execution recorded yet.</div>}
-          {scriptInfoLoading && (
+          {scriptInfoLoading && !rtb && (
             <div className="text-muted-foreground">Loading the Latest Result KPI configuration…</div>
           )}
-          {!scriptInfoLoading && pairsWithDerived.length > 0 && (
+          {(!scriptInfoLoading || rtb) && pairsWithDerived.length > 0 && (
             <>
               {issueResult && (issueStatus === "fail" || issueStatus === "pending") && runLog && (
                 <div className="border border-destructive/30 bg-destructive/5 rounded p-2">
@@ -256,9 +282,15 @@ export function ScenarioResultCard({
                         size="sm"
                         variant="ghost"
                         className="ml-auto h-7"
-                        disabled={!pair.comboId || runningComboId !== null || scenarioRunning}
+                        disabled={rtb || !pair.comboId || runningComboId !== null || scenarioRunning}
                         onClick={() => void runScenarioCombo(pair.comboId)}
-                        title={pair.comboId ? "Run this filter combination" : "No configured combination id"}
+                        title={
+                          rtb
+                            ? NOT_MIGRATED
+                            : pair.comboId
+                              ? "Run this filter combination"
+                              : "No configured combination id"
+                        }
                       >
                         <Play className="h-3 w-3 mr-1" />
                         {runningComboId === pair.comboId ? "Starting…" : "Run"}
@@ -284,7 +316,11 @@ export function ScenarioResultCard({
                             diff={r.diff}
                           />
                           {(pair.derivedStatus === "fail" || pair.derivedStatus === "pending") && (
-                            <RcaEditor trId={r.id} initial={r.analysis || ""} onSave={saveRca} />
+                            <RcaEditor
+                              trId={r.id}
+                              initial={r.analysis || ""}
+                              onSave={saveRca}
+                            />
                           )}
                         </div>
                       ) : (
@@ -308,7 +344,13 @@ export function ScenarioResultCard({
           )}
           <div className="flex flex-wrap gap-2 pt-2 border-t border-border">
             {l && latestDerivedStatus !== "pass" && (
-              <Button size="sm" variant="outline" onClick={() => proposeFix(l.id)}>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={rtb}
+                title={rtb ? NOT_MIGRATED : undefined}
+                onClick={() => proposeFix(l.id)}
+              >
                 <Wrench className="h-3 w-3 mr-1" /> Propose fix
               </Button>
             )}
@@ -320,7 +362,7 @@ export function ScenarioResultCard({
             <Button size="sm" variant="outline" onClick={defer}>
               <Clock className="h-3 w-3 mr-1" /> Defer for future
             </Button>
-            <HistoryToggle scenarioId={scenarioId} currentRunId={l?.run_id} />
+            <HistoryToggle scenarioId={scenarioId} currentRunId={l?.run_id} rtb={rtb} />
           </div>
         </div>
       )}
@@ -328,18 +370,33 @@ export function ScenarioResultCard({
   );
 }
 
-function HistoryToggle({ scenarioId, currentRunId }: { scenarioId: string; currentRunId?: string }) {
+function HistoryToggle({
+  scenarioId,
+  currentRunId,
+  rtb,
+}: {
+  scenarioId: string;
+  currentRunId?: string;
+  rtb: boolean;
+}) {
   const [show, setShow] = useState(false);
   const { data } = useQuery({
-    queryKey: ["scenario-history", scenarioId, show],
+    queryKey: ["scenario-history", scenarioId, show, rtb],
     enabled: show,
-    queryFn: async () =>
-      (await supabase
-        .from("test_results")
-        .select("id, run_id, status, criticality, severity, analysis, actual, expected, created_at")
-        .eq("scenario_id", scenarioId)
-        .order("created_at", { ascending: false })
-        .limit(50)).data ?? [],
+    queryFn: async () => {
+      if (rtb) {
+        const res = await fetchTestsStatusHistory(scenarioId, { limit: 50 });
+        return res.items;
+      }
+      return (
+        (await supabase
+          .from("test_results")
+          .select("id, run_id, status, criticality, severity, analysis, actual, expected, created_at")
+          .eq("scenario_id", scenarioId)
+          .order("created_at", { ascending: false })
+          .limit(50)).data ?? []
+      );
+    },
   });
   return (
     <div className="w-full">
@@ -357,7 +414,9 @@ function HistoryToggle({ scenarioId, currentRunId }: { scenarioId: string; curre
               <StatusChip status={h.status} />
               {(h.criticality || h.severity) && <StatusChip status={h.criticality || h.severity} />}
               <span className="mono text-muted-foreground">{new Date(h.created_at).toLocaleString()}</span>
-              <span className="flex-1 min-w-0 truncate">{storedRunLog(h) || "—"}</span>
+              <span className="flex-1 min-w-0 truncate">
+                {storedRunLog(h) || (h.has_analysis ? "Analysis available" : "—")}
+              </span>
               <span className="mono text-muted-foreground">run {h.run_id?.slice(0, 8)}</span>
             </Link>
           ))}
@@ -372,10 +431,12 @@ function RcaEditor({
   trId,
   initial,
   onSave,
+  disabled,
 }: {
   trId: string;
   initial: string;
   onSave: (trId: string, body: string) => void | Promise<void>;
+  disabled?: boolean;
 }) {
   const [val, setVal] = useState(initial);
   return (
@@ -385,8 +446,15 @@ function RcaEditor({
         onChange={(e) => setVal(e.target.value)}
         placeholder="Update RCA / analysis…"
         className="min-h-[60px] flex-1 text-xs"
+        disabled={disabled}
       />
-      <Button size="sm" variant="outline" onClick={() => onSave(trId, val)}>
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={disabled}
+        title={disabled ? NOT_MIGRATED : undefined}
+        onClick={() => onSave(trId, val)}
+      >
         <Save className="h-3 w-3 mr-1" /> Save RCA
       </Button>
     </div>

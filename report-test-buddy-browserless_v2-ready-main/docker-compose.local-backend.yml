@@ -1,0 +1,4 @@
+services:
+  web:
+    environment:
+      BACKEND_UPSTREAM: host.docker.internal:8000

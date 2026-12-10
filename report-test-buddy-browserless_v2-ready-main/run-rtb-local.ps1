@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   One-command local startup for Report Test Buddy (Browserless edition).
 
@@ -222,7 +222,13 @@ if (-not $SkipBrowserless) {
     # launch pool and queue the remaining orchestration requests.
     $concurrent = if ($env:BROWSERLESS_CONCURRENT) { $env:BROWSERLESS_CONCURRENT } else { "3" }
     $queued = if ($env:BROWSERLESS_QUEUED) { $env:BROWSERLESS_QUEUED } else { "20" }
-    $dockerCmd = "docker run --rm -p 3000:3000 --shm-size=2g --dns 8.8.8.8 --dns 1.1.1.1 --add-host mstr-prod.bayer.com:54.84.130.141 --add-host mstr-qa.bayer.com:54.84.103.229 -e TOKEN=$token -e CONCURRENT=$concurrent -e QUEUED=$queued -e TIMEOUT=$timeoutMs -e CORS=true -e 'DEFAULT_LAUNCH_ARGS=$args' ghcr.io/browserless/chromium:v2.55.4"
+    $resolveHosts = Join-Path $root "scripts\resolve-mstr-hosts.ps1"
+    if (Test-Path $resolveHosts) {
+      try { & $resolveHosts | Out-Null } catch { Write-Warn2 "resolve-mstr-hosts failed: $($_.Exception.Message) — using existing/default pins" }
+    }
+    $prodIp = if ($env:MSTR_PROD_IP) { $env:MSTR_PROD_IP } else { "54.84.130.141" }
+    $qaIp = if ($env:MSTR_QA_IP) { $env:MSTR_QA_IP } else { "54.84.103.229" }
+    $dockerCmd = "docker run --rm -p 3000:3000 --shm-size=2g --dns 8.8.8.8 --dns 1.1.1.1 --add-host mstr-prod.bayer.com:$prodIp --add-host mstr-qa.bayer.com:$qaIp -e TOKEN=$token -e CONCURRENT=$concurrent -e QUEUED=$queued -e TIMEOUT=$timeoutMs -e CORS=true -e 'DEFAULT_LAUNCH_ARGS=$args' ghcr.io/browserless/chromium:v2.55.4"
     Start-ChildCommand $root $dockerCmd
     Wait-Port 3000 "Browserless" 180 | Out-Null
   }

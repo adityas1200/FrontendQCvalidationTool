@@ -1,12 +1,17 @@
 import { createContext, useContext, useEffect, useState, ReactNode } from "react";
 import { Session, User } from "@supabase/supabase-js";
 import { supabase } from "@/integrations/supabase/client";
+import { isRtbAuth } from "@/lib/authMode";
+import * as rtbAuth from "@/api/auth";
+
+type AppUser = User | { id: string; email?: string | null };
 
 type Ctx = {
-  user: User | null;
+  user: AppUser | null;
   session: Session | null;
   roles: string[];
   isAdmin: boolean;
+  mustChangePassword: boolean;
   loading: boolean;
   refreshRoles: () => Promise<void>;
   signOut: () => Promise<void>;
@@ -17,12 +22,13 @@ const AuthCtx = createContext<Ctx>({
   session: null,
   roles: [],
   isAdmin: false,
+  mustChangePassword: false,
   loading: true,
   refreshRoles: async () => {},
   signOut: async () => {},
 });
 
-export function AuthProvider({ children }: { children: ReactNode }) {
+function SupabaseAuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
   const [user, setUser] = useState<User | null>(null);
   const [roles, setRoles] = useState<string[]>([]);
@@ -58,6 +64,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         session,
         roles,
         isAdmin: roles.includes("admin"),
+        mustChangePassword: false,
         loading,
         refreshRoles: () => loadRoles(user?.id ?? null),
         signOut: async () => {
@@ -68,6 +75,66 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       {children}
     </AuthCtx.Provider>
   );
+}
+
+function RtbAuthProvider({ children }: { children: ReactNode }) {
+  const [user, setUser] = useState<AppUser | null>(null);
+  const [roles, setRoles] = useState<string[]>([]);
+  const [mustChangePassword, setMustChangePassword] = useState(false);
+  const [loading, setLoading] = useState(true);
+
+  const loadMe = async () => {
+    try {
+      const data = await rtbAuth.me();
+      setUser({ id: data.id, email: data.email });
+      setRoles(data.roles || []);
+      setMustChangePassword(Boolean(data.must_change_password));
+    } catch {
+      setUser(null);
+      setRoles([]);
+      setMustChangePassword(false);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadMe();
+  }, []);
+
+  return (
+    <AuthCtx.Provider
+      value={{
+        user,
+        session: null,
+        roles,
+        isAdmin: roles.includes("admin"),
+        mustChangePassword,
+        loading,
+        refreshRoles: async () => {
+          await loadMe();
+        },
+        signOut: async () => {
+          try {
+            await rtbAuth.logout();
+          } finally {
+            setUser(null);
+            setRoles([]);
+            setMustChangePassword(false);
+          }
+        },
+      }}
+    >
+      {children}
+    </AuthCtx.Provider>
+  );
+}
+
+export function AuthProvider({ children }: { children: ReactNode }) {
+  if (isRtbAuth()) {
+    return <RtbAuthProvider>{children}</RtbAuthProvider>;
+  }
+  return <SupabaseAuthProvider>{children}</SupabaseAuthProvider>;
 }
 
 export const useAuth = () => useContext(AuthCtx);

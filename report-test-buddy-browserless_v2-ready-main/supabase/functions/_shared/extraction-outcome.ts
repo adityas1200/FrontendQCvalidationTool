@@ -54,7 +54,7 @@ export function isBrowserlessTimeoutError(error: unknown): boolean {
 
 export function isAuthFailureError(error: unknown): boolean {
   const text = String(error || "");
-  return /LOGIN_FAILED|AUTH_REQUIRED|session[\s_]*expir|login\s*page|auth_failure|stayed_on_login|invalid[\s_]*(credential|password|user)|wrong[\s_]*password|account[\s_]*(locked|expired|disabled)|account.*(lock|expir|disabl|suspend)/i.test(text);
+  return /LOGIN_FAILED|AUTH_REQUIRED|SIGNIN_TIMEOUT|signin_timeout|session[\s_]*expir|login\s*page|auth_failure|stayed_on_login|invalid[\s_]*(credential|password|user)|wrong[\s_]*password|account[\s_]*(locked|expired|disabled)|account.*(lock|expir|disabl|suspend)/i.test(text);
 }
 
 /** Nested execution envelopes must not hide a login failure from retry callers. */
@@ -93,7 +93,15 @@ export function classifyAuthFailureReason(
   if (/account.*(lock|expir|disabl|suspend)|locked|disabled/i.test(text)) {
     return "account_locked_or_expired";
   }
-  if (/invalid.*(credential|password|user)|bad.?credential|wrong.?password/i.test(text)) {
+  // Reachability / hang — not a bad password. Keep before credential heuristics.
+  if (/SIGNIN_TIMEOUT|signin[_\s-]*timeout|sign-?in completion not confirmed|hung|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|ERR_CONNECTION|net::ERR_/i.test(text)) {
+    return "signin_timeout";
+  }
+  if (/invalid.*(credential|password|user)|bad.?credential|wrong.?password|incorrect (user|password)/i.test(text)) {
+    return "invalid_credentials";
+  }
+  // Bare LOGIN_FAILED (without hang wording) → credential-class rejection.
+  if (/\bLOGIN_FAILED\b/i.test(text)) {
     return "invalid_credentials";
   }
   if (/sso|saml|oauth|interstitial|redirect/i.test(text)) {

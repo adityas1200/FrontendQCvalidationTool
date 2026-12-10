@@ -6,6 +6,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { AuthProvider } from "@/contexts/AuthContext";
 import { ThemeProvider } from "@/contexts/ThemeContext";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
+import { isRtbAuth } from "@/lib/authMode";
 import Auth from "./pages/Auth";
 import Profile from "./pages/Profile";
 import AdminUsers from "./pages/AdminUsers";
@@ -20,6 +21,7 @@ import RunDetail from "./pages/RunDetail";
 import SqlTemplates from "./pages/SqlTemplates";
 import SettingsPage from "./pages/Settings";
 import NotFound from "./pages/NotFound";
+import NotMigrated from "./pages/NotMigrated";
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -32,6 +34,57 @@ const queryClient = new QueryClient({
   },
 });
 
+/** Full chrome + routes; only migrated screens load real pages (no Supabase). */
+function RtbRoutes() {
+  const Placeholder = (
+    <ProtectedRoute>
+      <NotMigrated />
+    </ProtectedRoute>
+  );
+
+  return (
+    <Routes>
+      <Route path="/auth" element={<Auth />} />
+      <Route path="/sql-templates" element={<ProtectedRoute><SqlTemplates /></ProtectedRoute>} />
+      <Route path="/" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
+      <Route path="/reports" element={<ProtectedRoute><Reports /></ProtectedRoute>} />
+      <Route path="/reports/:id" element={<ProtectedRoute><ReportDetail /></ProtectedRoute>} />
+      <Route path="/scenarios" element={<ProtectedRoute><Scenarios /></ProtectedRoute>} />
+      <Route path="/scenarios/:id" element={Placeholder} />
+      <Route path="/runs" element={<ProtectedRoute><Runs /></ProtectedRoute>} />
+      <Route path="/runs/:id" element={<ProtectedRoute><RunDetail /></ProtectedRoute>} />
+      <Route path="/checks" element={Placeholder} />
+      <Route path="/tests" element={<Navigate to="/scenarios" replace />} />
+      <Route path="/profile" element={<ProtectedRoute><Profile /></ProtectedRoute>} />
+      <Route path="/admin/users" element={<ProtectedRoute adminOnly><AdminUsers /></ProtectedRoute>} />
+      <Route path="/settings" element={<ProtectedRoute adminOnly><NotMigrated /></ProtectedRoute>} />
+      <Route path="*" element={Placeholder} />
+    </Routes>
+  );
+}
+
+function SupabaseRoutes() {
+  return (
+    <Routes>
+      <Route path="/auth" element={<Auth />} />
+      <Route path="/" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
+      <Route path="/reports" element={<ProtectedRoute><Reports /></ProtectedRoute>} />
+      <Route path="/reports/:id" element={<ProtectedRoute><ReportDetail /></ProtectedRoute>} />
+      <Route path="/scenarios" element={<ProtectedRoute><Scenarios /></ProtectedRoute>} />
+      <Route path="/scenarios/:id" element={<ProtectedRoute><ScenarioDetail /></ProtectedRoute>} />
+      <Route path="/runs" element={<ProtectedRoute><Runs /></ProtectedRoute>} />
+      <Route path="/runs/:id" element={<ProtectedRoute><RunDetail /></ProtectedRoute>} />
+      <Route path="/checks" element={<ProtectedRoute><Checks /></ProtectedRoute>} />
+      <Route path="/tests" element={<Navigate to="/scenarios" replace />} />
+      <Route path="/sql-templates" element={<ProtectedRoute><SqlTemplates /></ProtectedRoute>} />
+      <Route path="/profile" element={<ProtectedRoute><Profile /></ProtectedRoute>} />
+      <Route path="/admin/users" element={<ProtectedRoute adminOnly><AdminUsers /></ProtectedRoute>} />
+      <Route path="/settings" element={<ProtectedRoute adminOnly><SettingsPage /></ProtectedRoute>} />
+      <Route path="*" element={<NotFound />} />
+    </Routes>
+  );
+}
+
 const App = () => (
   <QueryClientProvider client={queryClient}>
     <ThemeProvider>
@@ -40,23 +93,7 @@ const App = () => (
       <Sonner />
       <BrowserRouter>
         <AuthProvider>
-          <Routes>
-            <Route path="/auth" element={<Auth />} />
-            <Route path="/" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
-            <Route path="/reports" element={<ProtectedRoute><Reports /></ProtectedRoute>} />
-            <Route path="/reports/:id" element={<ProtectedRoute><ReportDetail /></ProtectedRoute>} />
-            <Route path="/scenarios" element={<ProtectedRoute><Scenarios /></ProtectedRoute>} />
-            <Route path="/scenarios/:id" element={<ProtectedRoute><ScenarioDetail /></ProtectedRoute>} />
-            <Route path="/runs" element={<ProtectedRoute><Runs /></ProtectedRoute>} />
-            <Route path="/runs/:id" element={<ProtectedRoute><RunDetail /></ProtectedRoute>} />
-            <Route path="/checks" element={<ProtectedRoute><Checks /></ProtectedRoute>} />
-            <Route path="/tests" element={<Navigate to="/scenarios" replace />} />
-            <Route path="/sql-templates" element={<ProtectedRoute><SqlTemplates /></ProtectedRoute>} />
-            <Route path="/profile" element={<ProtectedRoute><Profile /></ProtectedRoute>} />
-            <Route path="/admin/users" element={<ProtectedRoute adminOnly><AdminUsers /></ProtectedRoute>} />
-            <Route path="/settings" element={<ProtectedRoute adminOnly><SettingsPage /></ProtectedRoute>} />
-            <Route path="*" element={<NotFound />} />
-          </Routes>
+          {isRtbAuth() ? <RtbRoutes /> : <SupabaseRoutes />}
         </AuthProvider>
       </BrowserRouter>
     </TooltipProvider>

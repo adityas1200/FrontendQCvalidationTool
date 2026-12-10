@@ -1110,11 +1110,13 @@ export default function ScenarioDetail() {
         : null;
       const filtersApplied = row?.actual?.filters_applied || null;
       if (hasStoredActual || Object.keys(actualValues).length) {
-        pwResult[c.id] = { ...actualValues, combo_id: c.id, filters_applied: filtersApplied, error: row?.actual?.error, execution_status: row?.status, created_at: row?.created_at, run_id: row?.run_id, result_id: row?.id };
+        // Do not copy test_results.status into execution_status — "pending"/"pass"/"fail"
+        // are comparison outcomes and would make deriveExecutionOutcome ignore live KPI pass.
+        pwResult[c.id] = { ...actualValues, combo_id: c.id, filters_applied: filtersApplied, error: row?.actual?.error, created_at: row?.created_at, run_id: row?.run_id, result_id: row?.id };
       }
       if (expectedValues && Object.keys(expectedValues).length) {
         if (isReferenceMatch) {
-          refResult[c.id] = { ...expectedValues, combo_id: c.id, error: row?.expected?.error, execution_status: row?.status };
+          refResult[c.id] = { ...expectedValues, combo_id: c.id, error: row?.expected?.error };
         } else {
           const cols = Object.keys(expectedValues);
           comboMap[c.id] = { ok: true, rows: [expectedValues], columns: cols };
@@ -1188,7 +1190,14 @@ export default function ScenarioDetail() {
       ? tableLiveOverall
       : null;
   const displayedStatus: "pass" | "fail" | "pending" = outcomeStatus(deriveExecutionOutcome(
-    hasManual ? { actual: runResult, expected: refRunResult } : { actual: latest?.actual, expected: latest?.expected, status: latest?.status },
+    hasManual
+      ? { actual: runResult, expected: refRunResult }
+      : {
+          actual: latest?.actual,
+          expected: latest?.expected,
+          // Stale pending comparison status must not override live table pass/fail.
+          status: latest?.status === "pending" ? undefined : latest?.status,
+        },
     tableOverall || computedStatus || "pending",
   ));
   const syncLiveOverall: "pass" | "fail" | "pending" =
@@ -2441,6 +2450,8 @@ const KPI_META_KEYS = new Set([
   "periods", "missing", "unparsed_periods", "consecutive", "trend_error", "grains",
   "show_data_debug", "show_data_error", "extract_via", "first_col0", "selected_grain",
   "time_grain_click", "grain_retries", "headers", "tableData", "tabledata",
+  // Reference-script dumps nested under values — not comparable KPI cells.
+  "dates", "dates_iso", "log", "timings", "on_screen_selection",
 ]);
 
 const STRUCTURED_KPI_KEYS = new Set([
@@ -3094,15 +3105,18 @@ function statusFromKpis(
   if (trendStatus) return trendStatus;
   const expected = expectedValues && typeof expectedValues === "object" ? expectedValues : {};
   const configured = Object.keys(tolerances || {}).filter((k) => !isKpiNoiseKey(k));
-  const structured = collectStructuredKeys(actual, expected);
-  const extractedScalars = [actual, expected].flatMap((map) =>
-    Object.keys(map || {}).filter((k) => !isKpiNoiseKey(k) && !isStructuredKeyName(k) && !isStructuredKpiValue(map[k])),
+  // Same rule as resultKpiNames / storedResultKpiNames: Add/Remove KPI list wins.
+  // Do not union expected-only extras (e.g. reference script "Refresh Date" or
+  // nested dates/log dumps) — those kept stored status pending while Latest
+  // result already showed PASS for the configured KPIs.
+  const structured = configured.length
+    ? collectStructuredKeys(actual, expected).filter((k) =>
+      configured.some((c) => c.toLowerCase() === k.toLowerCase()))
+    : collectStructuredKeys(actual, expected);
+  const extractedScalars = (configured.length ? configured : Object.keys(actual)).filter(
+    (k) => !isKpiNoiseKey(k) && !isStructuredKeyName(k) && !isStructuredKpiValue((actual as any)[k]),
   );
-  const scalarKeys = Array.from(new Set([
-    ...configured.filter((k) => !isStructuredKeyName(k)),
-    ...extractedScalars,
-  ]));
-  const keys = Array.from(new Set([...structured, ...scalarKeys]));
+  const keys = Array.from(new Set([...structured, ...extractedScalars]));
   if (!keys.length) return "pending";
   const passes = keys.map((k) => {
     const a = resolveKpiValue(k, actual);
@@ -3110,6 +3124,7 @@ function statusFromKpis(
     // Grid/table vs a leftover named scalar is not a real KPI miss — skip it.
     if ((isStructuredKpiValue(a) || isStructuredKeyName(k)) && e != null && !isStructuredKpiValue(e) && !isStructuredKeyName(k)) return null;
     if ((isStructuredKpiValue(e) || isStructuredKeyName(k)) && a != null && !isStructuredKpiValue(a) && !isStructuredKeyName(k)) return null;
+    if (configured.length && (a == null || e == null)) return false;
     return evalPass(a, e, getTol(tolerances || {}, k));
   });
   return overallFromPassResults(passes);
@@ -3341,7 +3356,7 @@ async function persistReferenceHeadlessRun(opts: {
     const values = combos?.length ? (matchingCombo ? expectedByLabel.get(String(matchingCombo.id)) : null) : fallbackValues;
     if (!values || !Object.keys(values).length) continue;
     const prevExpected = (row.expected && typeof row.expected === "object") ? row.expected : {};
-    const actualValues = kpiMapFromStored(row.actual) || {};
+    const actualValues = aliasConfiguredKpis(kpiMapFromStored(row.actual) || {}, tolerances);
     const expected = {
       combo_id: matchingCombo?.id || prevExpected.combo_id,
       requested_filters: matchingCombo?.filters || prevExpected.requested_filters || {},
@@ -3353,9 +3368,12 @@ async function persistReferenceHeadlessRun(opts: {
     };
     // Pending comparison status is replaced by the new comparison, not used as
     // execution evidence. Actual errors/cancellation and side-level states stay.
+    // Ignore stale pending on the row and on side execution_status so a completed
+    // KPI comparison can persist as pass/fail (Latest result already shows pass).
     const status = outcomeStatus(deriveExecutionOutcome({
       ...row,
-      status: row.status === "pending" ? undefined : row.status,
+      status: undefined,
+      actual: { ...(row.actual || {}), execution_status: undefined },
       expected,
     }, statusFromKpis(actualValues, values, tolerances)));
     const { error } = await supabase.from("test_results").update({

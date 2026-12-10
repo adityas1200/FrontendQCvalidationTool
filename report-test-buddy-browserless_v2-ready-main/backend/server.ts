@@ -31,6 +31,7 @@ const FUNCTIONS = [
   "agent-scripts",
   "script-agent-chat",
   "bootstrap-admin",
+  "db-smoke",
   "playwright-runtime",
   "headless-trace",
   "run-warehouse-sql",

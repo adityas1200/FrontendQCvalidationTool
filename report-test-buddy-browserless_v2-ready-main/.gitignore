@@ -48,3 +48,13 @@ Thumbs.db
 *.tar
 *.tar.gz
 *.tgz
+
+*.egg-info/
+bl-*-result.json
+tmp-*.mjs
+
+bl-*.js
+bl-*.json
+tmp-*.json
+*.egg-info/
+tmp-*.mjs

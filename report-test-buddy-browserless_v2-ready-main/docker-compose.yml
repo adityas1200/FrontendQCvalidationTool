@@ -24,7 +24,7 @@ services:
     restart: unless-stopped
     depends_on:
       - backend
-
+ 
   backend:
     build:
       context: .
@@ -63,7 +63,7 @@ services:
     restart: unless-stopped
     depends_on:
       - browserless
-
+ 
   snowflake-sso:
     profiles: ["docker-sso"]
     build:
@@ -84,7 +84,7 @@ services:
       no_proxy: ${NO_PROXY:-127.0.0.1,localhost,backend,browserless,web}
       SNOWFLAKE_INSECURE_SSL: ${SNOWFLAKE_INSECURE_SSL:-true}
     restart: unless-stopped
-
+ 
   browserless:
     image: ghcr.io/browserless/chromium:v2.55.4
     ports:
@@ -97,20 +97,27 @@ services:
       QUEUED: ${BROWSERLESS_QUEUED:-20}
       TIMEOUT: ${BROWSERLESS_TIMEOUT_MS:-600000}
       CORS: "true"
-      # Do not pass the VDI Skyhigh proxy into Chromium (ERR_PROXY_CONNECTION_FAILED
-      # inside Docker). Ignore MITM TLS certs for MSTR; keep a 1x 1920x1080 viewport.
+      # Do not pass the VDI Skyhigh/Netskope proxy into Chromium. With Podman,
+      # host HTTP_PROXY is injected by default (--http-proxy=true) and breaks
+      # /chromium/function (WS to 0.0.0.0:3000 times out → HTTP 400 {"error":"Event"}).
+      # Prefer scripts/dev-browserless.ps1 locally (--http-proxy=false).
       DEFAULT_LAUNCH_ARGS: ${BROWSERLESS_LAUNCH_ARGS:-["--ignore-certificate-errors","--ignore-certificate-errors-spki-list","--window-size=1920,1080","--force-device-scale-factor=1"]}
-    # VDI: Bayer Ethernet DNS (10.30.189.4/6) returns NXDOMAIN for mstr-*.bayer.com
-    # so Chrome is forced through the PAC (Netskope). Public DNS has the real AWS
-    # ALB records, and this host can TCP :443 to those IPs without a proxy.
-    # Do not list Bayer DNS first — NXDOMAIN is authoritative and will not fall
-    # through. Do not set Chromium --proxy-server to Skyhigh (ERR_PROXY_CONNECTION_FAILED).
+      HTTP_PROXY: ""
+      HTTPS_PROXY: ""
+      http_proxy: ""
+      https_proxy: ""
+      NO_PROXY: "localhost,127.0.0.1,0.0.0.0,::1"
+      no_proxy: "localhost,127.0.0.1,0.0.0.0,::1"
+    # Use public DNS for mstr-*.bayer.com. Do not pin old ALB IPs in extra_hosts —
+    # stale pins (54.84.103.229 / 54.84.130.141) currently serve unrelated certs
+    # (*.zaius.com / art-internal) and return HTTP 403 "Blocked host".
+    # Do not set Chromium --proxy-server to Skyhigh (ERR_PROXY_CONNECTION_FAILED);
+    # Podman must also use --http-proxy=false (see scripts/dev-browserless.ps1).
     dns:
       - 8.8.8.8
       - 1.1.1.1
     extra_hosts:
       - "host.docker.internal:host-gateway"
-      - "mstr-prod.bayer.com:54.84.130.141"
-      - "mstr-qa.bayer.com:54.84.103.229"
     shm_size: "2g"
     restart: unless-stopped
+ 

@@ -2,11 +2,12 @@ import { verifyFilterEvidence } from "../_shared/filter-verification.ts";
 import { createTimingCollector } from "../_shared/run-timing.ts";
 import { parse } from "npm:acorn@^8.15.0";
 import { instrumentReportTiming } from "../_shared/script-timing.ts";
-import { prepareReportExecution } from "../_shared/report-login-safety.ts";
+import { prepareReportExecutionForAuth } from "../_shared/report-login-safety.ts";
+import { resolveSuiteAuthMode } from "../_shared/suite-auth-mode.ts";
 import { retryTransient } from "../_shared/transient-retry.ts";
 import { combinationId, matchCombination } from "../_shared/combination-identity.ts";
 import { deriveExecutionOutcome, outcomeCounts } from "../_shared/execution-status.ts";
-import { comboExecutionError, lookupConfiguredKpiValue, pickComboKpis, selectComboNode } from "../_shared/brand-extraction.ts";
+import { comboExecutionError, lookupConfiguredKpiValue, pickComboKpis, runtimeScrapeSucceeded, selectComboNode } from "../_shared/brand-extraction.ts";
 import { corsHeaders } from "../_shared/cors.ts";
 import { getServiceClient, getSupabaseForAccessToken, getSupabaseForRequest, requireAuth } from "../_shared/auth.ts";
 import { internalAuthSource, resolveFunctionAuth, resolveFunctionUrl } from "../_shared/internal-functions.ts";
@@ -161,19 +162,34 @@ function agentDebugLog(
   data: Record<string, unknown> = {},
   runId?: string | null,
 ) {
-  fetch("http://127.0.0.1:7601/ingest/7fea574a-90a5-4c13-82f0-235afdf7c6c7", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "b772b1" },
-    body: JSON.stringify({
-      sessionId: "b772b1",
-      runId: runId || "suite-ref",
-      hypothesisId,
-      location,
-      message,
-      data,
-      timestamp: Date.now(),
-    }),
-  }).catch(() => {});
+  const payload = {
+    sessionId: "bf0316",
+    runId: runId || "brand-run",
+    hypothesisId,
+    location,
+    message,
+    data,
+    timestamp: Date.now(),
+  };
+  // Local Cursor debug ingest. Prefer host.docker.internal from containers;
+  // also try loopback for native Deno. No-op when unreachable (e.g. AWS).
+  for (const base of ["http://host.docker.internal:7488", "http://127.0.0.1:7488"]) {
+    fetch(`${base}/ingest/99720829-72dc-4540-8f45-720471e8689f`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "bf0316" },
+      body: JSON.stringify(payload),
+    }).catch(() => {});
+  }
+  try {
+    Deno.writeTextFileSync(
+      String(Deno.env.get("RTB_DEBUG_LOG") ||
+        "c:/Users/EKGAH/OneDrive - Bayer/Personal Data/project/frontendQCvalidation/.cursor/debug-bf0316.log"),
+      `${JSON.stringify(payload)}\n`,
+      { append: true },
+    );
+  } catch { /* ignore */ }
+  // Always persist via orchestrator jsonl so brand-run evidence survives on any host.
+  jsonLog("agent_debug", { hypothesisId, location, message, ...data, debug_run_id: runId || null });
 }
 // #endregion
 
@@ -329,6 +345,16 @@ function orchestrateConcurrency(override?: unknown): number {
   const raw = Deno.env.get("ORCHESTRATE_CONCURRENCY") || Deno.env.get("BROWSERLESS_CONCURRENT") || "3";
   const n = Number(raw);
   return Number.isFinite(n) && n >= 1 ? Math.min(10, Math.floor(n)) : 3;
+}
+
+/** When true, main and reference of the same scenario scrape in parallel (separate CDP slots). Default false. */
+function suiteMainRefParallel(): boolean {
+  const raw = (Deno.env.get("SUITE_MAIN_REF_PARALLEL") || "").trim().toLowerCase();
+  return raw === "true" || raw === "1" || raw === "yes";
+}
+
+function suiteAuthModeForRun(): ReturnType<typeof resolveSuiteAuthMode> {
+  return resolveSuiteAuthMode(null);
 }
 
 async function findActiveRunConflict(
@@ -845,7 +871,7 @@ function collectMatrixComboValues(payload: any): Array<Record<string, any>> | nu
 function comboExtractionNeedsRetry(
   payload: any,
   comboLabel: string | null,
-  opts?: { requireStructured?: boolean; configuredLabels?: string[] },
+  opts?: { requireStructured?: boolean; configuredLabels?: string[]; debugCtx?: Record<string, unknown> },
 ): boolean {
   if (comboExecutionError(payload, comboLabel)) return true;
   const exec = payload?.extracted;
@@ -853,6 +879,10 @@ function comboExtractionNeedsRetry(
   const usableCount = countUsableKpisInPayload(payload, comboLabel);
   const requireStructured = opts?.requireStructured ||
     (opts?.configuredLabels || []).some((label) => looksLikeStructuredKpiLabel(label));
+  const configured = (opts?.configuredLabels || []).map((l) => String(l || "").trim()).filter(Boolean);
+  const completeness = configured.length
+    ? assessConfiguredCompleteness(configured, values || {})
+    : null;
 
   // Grid / chart / Show Data: always retry when the structured extract is missing,
   // even if other keys (filters_applied, debug) made usableCount > 0.
@@ -865,6 +895,12 @@ function comboExtractionNeedsRetry(
       matrixComboValues: comboLabel ? undefined : (collectMatrixComboValues(payload) || undefined),
     })
   ) {
+    // #region agent log
+    agentDebugLog("A", "agent-orchestrate/index.ts:comboExtractionNeedsRetry", "retry=true structured missing", {
+      combo: comboLabel, usableCount, requireStructured, missing: completeness?.missing || [],
+      ...(opts?.debugCtx || {}),
+    }, opts?.debugCtx?.run_id as string | undefined);
+    // #endregion
     return true;
   }
 
@@ -874,9 +910,23 @@ function comboExtractionNeedsRetry(
     const grains = values?.grains && typeof values.grains === "object"
       ? Object.values(values.grains)
       : [];
-    return grains.some((grain: any) =>
+    const trendRetry = grains.some((grain: any) =>
       /still looks weekly|no time periods extracted|could not parse/i.test(String(grain?.trend_error || ""))
     );
+    // #region agent log
+    agentDebugLog("A", "agent-orchestrate/index.ts:comboExtractionNeedsRetry", "usableCount>0 gate", {
+      combo: comboLabel,
+      usableCount,
+      trendRetry,
+      configured_total: configured.length,
+      configured_missing: completeness?.missing || [],
+      configured_present: completeness?.present || [],
+      completeness_category: completeness?.category || null,
+      skips_configured_partial: !trendRetry && !!(completeness && completeness.missing.length > 0),
+      ...(opts?.debugCtx || {}),
+    }, opts?.debugCtx?.run_id as string | undefined);
+    // #endregion
+    return trendRetry;
   }
   if (payload?.error || payload?.ok === false || exec?.ok === false || exec?.error) return true;
   if (!values || !Object.keys(values).length) return true;
@@ -1580,7 +1630,17 @@ Deno.serve(async (req) => {
               await cancellation.throwIfCancelled(
                 runtimeCtx(target, comboLabel, 1, "before_runtime"),
               );
-              const timedBody = { ...body, code: instrumentReportTiming(prepareReportExecution(String(body.code || ""), parse), parse) };
+              const suiteAuthMode = typeof body.suite_auth_mode === "string"
+                ? resolveSuiteAuthMode(body)
+                : suiteAuthModeForRun();
+              const timedBody = {
+                ...body,
+                suite_auth_mode: suiteAuthMode,
+                code: instrumentReportTiming(
+                  prepareReportExecutionForAuth(String(body.code || ""), parse, suiteAuthMode),
+                  parse,
+                ),
+              };
               const timedCall = async (attempt: number, reason: string | null) => {
                 const stopped = stoppedReportLogins.get(loginKey);
                 if (stopped) return { ...stopped, __rtb_login_blocked: true };
@@ -1692,13 +1752,15 @@ Deno.serve(async (req) => {
                 });
                 const mainBody = {
                   mode: "headless",
+                  prefer_cdp: true,
                   scenario_id: s.id,
                   code: executableCode,
                   filter_combinations: [{ id: combo.id, label: combo.label, filters: combo.filters || {} }],
                 };
-                const mainResponse = await invokeRuntimeWithRetry(mainBody, "main", combo.label);
+                let mainResponse: any;
                 let referenceResponse: any = null;
-                if (isRef && !refError && refCode) {
+                const wantRef = Boolean(isRef && !refError && refCode);
+                if (wantRef && suiteMainRefParallel()) {
                   await cancellation.throwIfCancelled({
                     checkpoint: "before_reference",
                     report_id: reportId,
@@ -1708,12 +1770,36 @@ Deno.serve(async (req) => {
                   });
                   const referenceBody = {
                     mode: "headless",
+                    prefer_cdp: true,
                     scenario_id: s.id,
                     code: refCode,
                     target: "reference",
                     filter_combinations: [{ id: combo.id, label: combo.label, filters: combo.filters || {} }],
                   };
-                  referenceResponse = await invokeRuntimeWithRetry(referenceBody, "reference", combo.label);
+                  [mainResponse, referenceResponse] = await Promise.all([
+                    invokeRuntimeWithRetry(mainBody, "main", combo.label),
+                    invokeRuntimeWithRetry(referenceBody, "reference", combo.label),
+                  ]);
+                } else {
+                  mainResponse = await invokeRuntimeWithRetry(mainBody, "main", combo.label);
+                  if (wantRef) {
+                    await cancellation.throwIfCancelled({
+                      checkpoint: "before_reference",
+                      report_id: reportId,
+                      scenario_id: s.id,
+                      combo: combo.label,
+                      target: "reference",
+                    });
+                    const referenceBody = {
+                      mode: "headless",
+                      prefer_cdp: true,
+                      scenario_id: s.id,
+                      code: refCode,
+                      target: "reference",
+                      filter_combinations: [{ id: combo.id, label: combo.label, filters: combo.filters || {} }],
+                    };
+                    referenceResponse = await invokeRuntimeWithRetry(referenceBody, "reference", combo.label);
+                  }
                 }
                 return { key: String(combo.id), mainResponse, referenceResponse };
               }, () => cancellation.isCancelled());
@@ -1740,23 +1826,63 @@ Deno.serve(async (req) => {
                 combo_count: hasCombos ? combos.length : 0,
                 isolate: false,
               });
-              [runResp, refRespRaw] = await Promise.all([
-                invokeRuntimeWithRetry({
+              // Default: main then reference. SUITE_MAIN_REF_PARALLEL=true runs both
+              // at once in separate CDP slots/contexts (warm sessions only are safe).
+              const wantRef = Boolean(isRef && !refError && refCode);
+              const parallelMainRef = wantRef && suiteMainRefParallel();
+              refRespRaw = null;
+              const suiteAuthMode = suiteAuthModeForRun();
+              if (parallelMainRef) {
+                const [mainR, refR] = await Promise.all([
+                  invokeRuntimeWithRetry({
+                    mode: "headless",
+                    prefer_cdp: true,
+                    suite_auth_mode: suiteAuthMode,
+                    scenario_id: s.id,
+                    code: executableCode,
+                    ...(fullMatrix ? { filter_combinations: fullMatrix } : {}),
+                  }, "main", null),
+                  invokeRuntimeWithRetry({
+                    mode: "headless",
+                    prefer_cdp: true,
+                    suite_auth_mode: suiteAuthMode,
+                    scenario_id: s.id,
+                    code: refCode,
+                    target: "reference",
+                    ...(fullMatrix ? { filter_combinations: fullMatrix } : {}),
+                  }, "reference", null),
+                ]);
+                runResp = mainR;
+                refRespRaw = refR;
+              } else {
+                runResp = await invokeRuntimeWithRetry({
                   mode: "headless",
+                  prefer_cdp: true,
+                  suite_auth_mode: suiteAuthMode,
                   scenario_id: s.id,
                   code: executableCode,
                   ...(fullMatrix ? { filter_combinations: fullMatrix } : {}),
-                }, "main", null),
-                (isRef && !refError && refCode)
-                  ? invokeRuntimeWithRetry({
-                      mode: "headless",
-                      scenario_id: s.id,
-                      code: refCode,
-                      target: "reference",
-                      ...(fullMatrix ? { filter_combinations: fullMatrix } : {}),
-                    }, "reference", null)
-                  : Promise.resolve(null),
-              ]);
+                }, "main", null);
+                if (wantRef) {
+                  refRespRaw = await invokeRuntimeWithRetry({
+                    mode: "headless",
+                    prefer_cdp: true,
+                    suite_auth_mode: suiteAuthMode,
+                    scenario_id: s.id,
+                    code: refCode,
+                    target: "reference",
+                    ...(fullMatrix ? { filter_combinations: fullMatrix } : {}),
+                  }, "reference", null);
+                }
+              }
+              jsonLog("main_ref_login_order", {
+                run_id: run.id,
+                scenario_id: s.id,
+                order: parallelMainRef ? "main_parallel_reference" : "main_then_reference",
+                reference_invoked: wantRef,
+                suite_main_ref_parallel: suiteMainRefParallel(),
+                suite_auth_mode: suiteAuthMode,
+              });
               // #region agent log
               {
                 const resultKeys = (resp: any) => {
@@ -1765,19 +1891,49 @@ Deno.serve(async (req) => {
                   const nested = root.results && typeof root.results === "object" ? root.results : root;
                   return Object.keys(nested).filter((k) => !String(k).startsWith("__")).slice(0, 20);
                 };
-                agentDebugLog("A", "agent-orchestrate/index.ts:after_parallel_scrape", "main+ref Promise.all finished", {
+                const scrapeCombos = hasCombos
+                  ? combos.map((c) => ({ id: c.id, label: c.label }))
+                  : [];
+                const mainScrapeOk = runtimeScrapeSucceeded(runResp, scrapeCombos);
+                const refScrapeOk = refRespRaw == null
+                  ? null
+                  : runtimeScrapeSucceeded(refRespRaw, scrapeCombos);
+                const mainClass = classifyRuntimePayload(runResp, { target: "main" });
+                const refClass = refRespRaw == null ? null : classifyRuntimePayload(refRespRaw, { target: "reference" });
+                const pathOnly = (u: string | null) => {
+                  try { return u ? new URL(u).pathname : null; } catch { return u; }
+                };
+                const hostOnly = (u: string | null) => {
+                  try { return u ? new URL(u).host : null; } catch { return null; }
+                };
+                agentDebugLog("A", "agent-orchestrate/index.ts:after_parallel_scrape", "main+ref sequential scrape finished", {
                   run_id: run.id,
                   scenario_id: s.id,
                   ref_code_bytes: refCode ? refCode.length : 0,
                   main_code_bytes: executableCode ? String(executableCode).length : 0,
-                  main_ok: runResp?.ok !== false && !runResp?.error,
-                  ref_ok: refRespRaw == null ? null : (refRespRaw?.ok !== false && !refRespRaw?.error),
-                  ref_error: refRespRaw?.error || refRespRaw?.extracted?.error || null,
+                  main_ok: mainScrapeOk,
+                  ref_ok: refScrapeOk,
+                  main_scrape_error: mainScrapeOk ? null : (comboExecutionError(runResp, scrapeCombos[0]?.label ?? null, scrapeCombos[0]?.id ?? null) || runResp?.error || runResp?.extracted?.error || "scrape_failed"),
+                  ref_error: refScrapeOk === false
+                    ? (comboExecutionError(refRespRaw, scrapeCombos[0]?.label ?? null, scrapeCombos[0]?.id ?? null) || refRespRaw?.error || refRespRaw?.extracted?.error || "scrape_failed")
+                    : (refRespRaw?.error || refRespRaw?.extracted?.error || null),
                   main_result_keys: resultKeys(runResp),
                   ref_result_keys: resultKeys(refRespRaw),
                   main_usable_null_label: countUsableKpisInPayload(runResp, null),
                   ref_usable_null_label: refRespRaw ? countUsableKpisInPayload(refRespRaw, null) : null,
                   combo_count: combos.length,
+                  suite_auth_mode: suiteAuthMode,
+                  main_auth_reused: runResp?.auth_session_reused ?? null,
+                  ref_auth_reused: refRespRaw?.auth_session_reused ?? null,
+                  main_auth_failure: mainClass.auth_failure,
+                  main_auth_error: mainClass.error,
+                  main_final_host: hostOnly(mainClass.url),
+                  main_final_path: pathOnly(mainClass.url),
+                  ref_auth_failure: refClass?.auth_failure ?? null,
+                  ref_auth_error: refClass?.error ?? null,
+                  ref_final_host: hostOnly(refClass?.url || null),
+                  ref_final_path: pathOnly(refClass?.url || null),
+                  login_key_stopped_count: stoppedReportLogins.size,
                 }, run.id);
               }
               // #endregion
@@ -1887,13 +2043,33 @@ Deno.serve(async (req) => {
             if (hasCombos && !isolateCombos && !isPccScenario) {
               for (const combo of combos) {
                 const current = selectedResponse(runResp, combo);
-                if (comboExecutionError(current, combo.label) || comboExtractionNeedsRetry(current, combo.label, { requireStructured: requireStructuredExtraction, configuredLabels: comparisonKpiLabels })) {
-                  const retried = await invokeRuntimeWithRetry({ mode: "headless", scenario_id: s.id, code: executableCode, filter_combinations: [{ id: combo.id, label: combo.label, filters: combo.filters || {} }] }, "main", combo.label);
+                const mainNeedsRetry = comboExecutionError(current, combo.label) || comboExtractionNeedsRetry(current, combo.label, {
+                  requireStructured: requireStructuredExtraction,
+                  configuredLabels: comparisonKpiLabels,
+                  debugCtx: { run_id: run.id, scenario_id: s.id, target: "main" },
+                });
+                // #region agent log
+                agentDebugLog("B", "agent-orchestrate/index.ts:main_combo_retry_gate", "main per-combo retry gate", {
+                  run_id: run.id,
+                  scenario_id: s.id,
+                  combo: combo.label,
+                  needs_retry: mainNeedsRetry,
+                  exec_error: comboExecutionError(current, combo.label),
+                  usable_count: countUsableKpisInPayload(current, combo.label),
+                  configured_total: comparisonKpiLabels.length,
+                }, run.id);
+                // #endregion
+                if (mainNeedsRetry) {
+                  const retried = await invokeRuntimeWithRetry({ mode: "headless", prefer_cdp: true, scenario_id: s.id, code: executableCode, filter_combinations: [{ id: combo.id, label: combo.label, filters: combo.filters || {} }] }, "main", combo.label);
                   isolatedRunResponses.set(String(combo.id), retried);
                 }
                 if (isRef && !refError && refCode) {
                   const reference = selectedResponse(refResp, combo);
-                  const refNeedsRetry = comboExecutionError(reference, combo.label) || comboExtractionNeedsRetry(reference, combo.label, { requireStructured: requireStructuredExtraction, configuredLabels: comparisonKpiLabels });
+                  const refNeedsRetry = comboExecutionError(reference, combo.label) || comboExtractionNeedsRetry(reference, combo.label, {
+                    requireStructured: requireStructuredExtraction,
+                    configuredLabels: comparisonKpiLabels,
+                    debugCtx: { run_id: run.id, scenario_id: s.id, target: "reference" },
+                  });
                   // #region agent log
                   {
                     const scraped = pickComboKpis(reference, combo.label, comparisonKpiLabels, kpiAliases) || {};
@@ -1915,7 +2091,7 @@ Deno.serve(async (req) => {
                   }
                   // #endregion
                   if (refNeedsRetry) {
-                    const retried = await invokeRuntimeWithRetry({ mode: "headless", scenario_id: s.id, code: refCode, target: "reference", filter_combinations: [{ id: combo.id, label: combo.label, filters: combo.filters || {} }] }, "reference", combo.label);
+                    const retried = await invokeRuntimeWithRetry({ mode: "headless", prefer_cdp: true, scenario_id: s.id, code: refCode, target: "reference", filter_combinations: [{ id: combo.id, label: combo.label, filters: combo.filters || {} }] }, "reference", combo.label);
                     isolatedRefResponses.set(String(combo.id), retried);
                   }
                 }

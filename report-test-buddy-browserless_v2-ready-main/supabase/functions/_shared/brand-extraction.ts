@@ -141,3 +141,18 @@ export function comboExecutionError(payload: unknown, label: string | null, comb
   if (!node) return label === null ? "No extraction result returned" : `No extraction result for combination: ${label}`;
   return executionErrors(node)[0] || ownError(node);
 }
+
+/** True only when the runtime returned a real scrape success (not merely HTTP/extracted_ok). */
+export function runtimeScrapeSucceeded(
+  payload: unknown,
+  combos: Array<{ id?: string | null; label: string }> = [],
+): boolean {
+  if (payload == null || typeof payload !== "object") return false;
+  const resp = payload as ValueMap;
+  if (resp.__rtb_login_blocked) return false;
+  if (resp.ok === false || resp.error) return false;
+  const extracted = isMap(resp.extracted) ? resp.extracted : null;
+  if (extracted && (extracted.ok === false || extracted.error)) return false;
+  if (!combos.length) return !comboExecutionError(payload, null);
+  return combos.every((c) => !comboExecutionError(payload, c.label, c.id ?? null));
+}

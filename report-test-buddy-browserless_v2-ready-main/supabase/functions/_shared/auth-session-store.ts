@@ -32,6 +32,37 @@ export function isValidStorageState(state: unknown): state is PlaywrightStorageS
   return hasCookies || hasOrigins;
 }
 
+/**
+ * True when cookie `expires` timestamps (Playwright unix seconds) show the
+ * session is past its shelf life. Session cookies (expires <= 0) are ignored;
+ * file TTL still applies via loadAuthSession.
+ */
+export function cookiesLookExpired(state: PlaywrightStorageState | null | undefined): boolean {
+  if (!state || !Array.isArray(state.cookies) || state.cookies.length === 0) return true;
+  const nowSec = Date.now() / 1000;
+  const dated = state.cookies.filter((c) => {
+    const exp = Number((c as { expires?: unknown })?.expires);
+    return Number.isFinite(exp) && exp > 0;
+  });
+  if (!dated.length) return false;
+  return dated.every((c) => Number((c as { expires?: unknown }).expires) < nowSec);
+}
+
+/**
+ * Warm = reusable for parallel CDP jobs. Cold = missing/empty/expired cookies
+ * or a payload that already redirected to a login page — those fresh logins
+ * must be serialized per credential profile.
+ */
+export function sessionLooksCold(
+  state: PlaywrightStorageState | null | undefined,
+  evidence?: unknown,
+): boolean {
+  if (evidence != null && shouldClearAuthSession(evidence)) return true;
+  if (!isValidStorageState(state)) return true;
+  if (cookiesLookExpired(state)) return true;
+  return false;
+}
+
 /** Pathname only — never includes query/hash (may hold session tokens). */
 export function pathnameOnly(url: unknown): string | null {
   if (typeof url !== "string" || !url.trim()) return null;

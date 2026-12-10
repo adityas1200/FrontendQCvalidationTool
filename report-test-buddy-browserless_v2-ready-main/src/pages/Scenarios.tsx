@@ -2,6 +2,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
+import { isRtbAuth } from "@/lib/authMode";
+import { fetchScreensTree } from "@/api/screens";
+import { restoreScenario } from "@/api/testsStatus";
+import { ApiError } from "@/api/client";
+import { fetchRtbScenariosPivot } from "@/lib/rtbScenariosPivot";
 import { AppLayout } from "@/components/AppLayout";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -77,6 +82,7 @@ function resultDetailRows(row: any): any[][] {
 }
 
 export default function Scenarios() {
+  const rtb = isRtbAuth();
   const [params] = useSearchParams();
   const deferred = params.get("deferred") === "true";
   const urlStatus = params.get("status") || "all";
@@ -91,13 +97,31 @@ export default function Scenarios() {
   const previousActiveRunCount = useRef(0);
 
   const { data: workstreams } = useQuery({
-    queryKey: ["ws-list"],
+    queryKey: ["ws-list", rtb],
+    enabled: !rtb,
     queryFn: async () => (await supabase.from("workstreams").select("id, name")).data ?? [],
   });
 
+  const { data: rtbWorkstreams } = useQuery({
+    queryKey: ["ws-list-rtb"],
+    enabled: rtb,
+    queryFn: async () => (await fetchScreensTree({ limit: 500 })).workstreams,
+  });
+
+  const wsOptions = rtb ? rtbWorkstreams ?? [] : workstreams ?? [];
+
   const { data, refetch } = useQuery({
-    queryKey: ["scenarios-pivot", deferred],
+    queryKey: ["scenarios-pivot", deferred, rtb, wsId, criticality, status, search],
     queryFn: async () => {
+      if (rtb) {
+        return fetchRtbScenariosPivot({
+          deferred,
+          workstream_id: wsId !== "all" ? wsId : undefined,
+          criticality,
+          status,
+          q: search.trim() || undefined,
+        });
+      }
       const scenarios =
         (await supabase
           .from("scenarios")
@@ -186,18 +210,20 @@ export default function Scenarios() {
     const q = search.toLowerCase().trim();
     return (data || []).filter((row: any) => {
       const s = row.scenario;
-      if (wsId !== "all" && s.reports?.workstream_id !== wsId) return false;
-      if (status !== "all") {
-        const st = row.overallStatus || "pending";
-        if (status === "ran") {
-          if (st === "pending") return false;
-        } else if (st !== status) {
-          return false;
+      if (!rtb) {
+        if (wsId !== "all" && s.reports?.workstream_id !== wsId) return false;
+        if (status !== "all") {
+          const st = row.overallStatus || "pending";
+          if (status === "ran") {
+            if (st === "pending") return false;
+          } else if (st !== status) {
+            return false;
+          }
         }
-      }
-      if (criticality !== "all") {
-        const c = (row.latest?.criticality || s.criticality || "medium").toLowerCase();
-        if (c !== criticality) return false;
+        if (criticality !== "all") {
+          const c = (row.latest?.criticality || s.criticality || "medium").toLowerCase();
+          if (c !== criticality) return false;
+        }
       }
       if (!q) return true;
       return (
@@ -208,12 +234,20 @@ export default function Scenarios() {
         String(row.latest?.actual?.error || row.latest?.expected?.error || "").toLowerCase().includes(q)
       );
     });
-  }, [data, search, status, wsId, criticality]);
+  }, [data, search, status, wsId, criticality, rtb]);
 
   const restore = async (id: string) => {
-    await supabase.from("scenarios").update({ deferred: false }).eq("id", id);
-    toast.success("Restored");
-    refetch();
+    try {
+      if (rtb) {
+        await restoreScenario(id);
+      } else {
+        await supabase.from("scenarios").update({ deferred: false }).eq("id", id);
+      }
+      toast.success("Restored");
+      refetch();
+    } catch (e: unknown) {
+      toast.error(e instanceof ApiError ? e.code : (e as Error)?.message || "Restore failed");
+    }
   };
 
   const exportExcel = () => {
@@ -267,7 +301,7 @@ export default function Scenarios() {
             <SelectTrigger className="w-48"><SelectValue /></SelectTrigger>
             <SelectContent>
               <SelectItem value="all">All reports</SelectItem>
-              {(workstreams || []).map((w: any) => (
+              {wsOptions.map((w: any) => (
                 <SelectItem key={w.id} value={w.id}>{w.name}</SelectItem>
               ))}
             </SelectContent>
@@ -323,7 +357,9 @@ export default function Scenarios() {
                   onChanged={refetch}
                   rightSlot={
                     deferred ? (
-                      <Button size="sm" variant="outline" onClick={() => restore(s.id)}>Restore</Button>
+                      <Button size="sm" variant="outline" onClick={() => restore(s.id)}>
+                        Restore
+                      </Button>
                     ) : undefined
                   }
                 />

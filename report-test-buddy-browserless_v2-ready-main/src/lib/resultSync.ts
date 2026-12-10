@@ -19,10 +19,12 @@ export function buildSyncRows(runId: string, scenarioId: string, combos: any[], 
       : previous?.expected || {};
     const diff = actualUpdated || expectedUpdated ? null : previous?.diff ?? null;
     // A fresh comparison must not inherit a pending aggregate from a one-sided
-    // live preview. Side-level execution states still retain their precedence.
+    // live preview or a stale pending DB row. Side-level execution states still
+    // retain their precedence inside deriveStoredResultStatus.
+    const prior = previous?.status;
     const fallbackStatus = actualUpdated || expectedUpdated
       ? (incoming?.status === "pending" ? undefined : incoming?.status)
-      : previous?.status || "pending";
+      : (prior === "pending" ? undefined : (prior || undefined));
     const status = deriveStoredResultStatus({ actual, expected, diff, spec: { kpi_tolerances: snapshot }, fallbackStatus });
     return [{ run_id: runId, scenario_id: scenarioId, actual, expected, status, diff, analysis: "Updated from explicit Sync" }];
   });

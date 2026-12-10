@@ -2,6 +2,14 @@ import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
+import { isRtbAuth } from "@/lib/authMode";
+import {
+  deferScenario,
+  fetchTestsStatusHistory,
+  saveTestResultAnalysis,
+} from "@/api/testsStatus";
+import { ApiError } from "@/api/client";
+import { ResultScreenshotLink } from "@/lib/resultScreenshot";
 import { invokeFunction } from "@/lib/functions";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -34,6 +42,8 @@ type TR = {
   screenshot_url?: string | null;
   created_at: string;
 };
+
+const NOT_MIGRATED = "Not migrated yet";
 
 type Props = {
   scenarioId: string;
@@ -75,10 +85,12 @@ export function RunScenarioCard({
   defaultOpen,
   onChanged,
 }: Props) {
+  const rtb = isRtbAuth();
   const [open, setOpen] = useState(!!defaultOpen);
   const latest = results[0];
   const { data: script } = useQuery({
     queryKey: ["scenario-tolerances", scenarioId],
+    enabled: !rtb,
     queryFn: async () =>
       (await fetchCanonicalScript(scenarioId, "assertion_spec")).data,
     staleTime: 0,
@@ -114,16 +126,34 @@ export function RunScenarioCard({
   };
 
   const defer = async () => {
-    await supabase.from("scenarios").update({ deferred: true }).eq("id", scenarioId);
-    toast.success("Deferred — agent will skip in future runs");
-    onChanged?.();
+    try {
+      if (rtb) {
+        // Keep today's Run-detail behaviour: deferred flag only (no note_memory).
+        await deferScenario(scenarioId, false);
+      } else {
+        await supabase.from("scenarios").update({ deferred: true }).eq("id", scenarioId);
+      }
+      toast.success("Deferred — agent will skip in future runs");
+      onChanged?.();
+    } catch (e: unknown) {
+      toast.error(e instanceof ApiError ? e.code : (e as Error)?.message || "Defer failed");
+    }
   };
 
   const saveRca = async (trId: string, body: string) => {
     if (!body.trim()) return;
-    await supabase.from("test_results").update({ analysis: body }).eq("id", trId);
-    toast.success("RCA updated");
-    onChanged?.();
+    try {
+      if (rtb) {
+        // Keep today's Run-detail behaviour: analysis only (no operator_notes).
+        await saveTestResultAnalysis(trId, body, false);
+      } else {
+        await supabase.from("test_results").update({ analysis: body }).eq("id", trId);
+      }
+      toast.success("RCA updated");
+      onChanged?.();
+    } catch (e: unknown) {
+      toast.error(e instanceof ApiError ? e.code : (e as Error)?.message || "Save failed");
+    }
   };
 
   const overallStatus = overallFromStatuses(resultsWithDerived.map((r: any) => r.derivedStatus));
@@ -225,20 +255,23 @@ export function RunScenarioCard({
               )}
             </div>
           )}
-          {latest?.screenshot_url && (
-            <a
-              href={latest.screenshot_url}
-              target="_blank"
-              rel="noreferrer"
-              className="text-accent hover:underline"
-            >
-              View screenshot →
-            </a>
+          <ResultScreenshotLink result={latest} />
+          {latest && showLatestFailureDetails && (
+            <RcaEditor
+              trId={latest.id}
+              initial={latest.analysis || ""}
+              onSave={saveRca}
+            />
           )}
-          {latest && showLatestFailureDetails && <RcaEditor trId={latest.id} initial={latest.analysis || ""} onSave={saveRca} />}
           <div className="flex flex-wrap gap-2 pt-2 border-t border-border">
             {latest && showLatestFailureDetails && (
-              <Button size="sm" variant="outline" onClick={() => proposeFix(latest.id)}>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={rtb}
+                title={rtb ? NOT_MIGRATED : undefined}
+                onClick={() => proposeFix(latest.id)}
+              >
                 <Wrench className="h-3 w-3 mr-1" /> Propose fix
               </Button>
             )}
@@ -250,7 +283,7 @@ export function RunScenarioCard({
             <Button size="sm" variant="outline" onClick={defer}>
               <Clock className="h-3 w-3 mr-1" /> Defer for future
             </Button>
-            <HistoryToggle scenarioId={scenarioId} currentRunId={latest?.run_id} />
+            <HistoryToggle scenarioId={scenarioId} currentRunId={latest?.run_id} rtb={rtb} />
           </div>
         </div>
       )}
@@ -393,23 +426,32 @@ function ScenarioResultTable({
 function HistoryToggle({
   scenarioId,
   currentRunId,
+  rtb,
 }: {
   scenarioId: string;
   currentRunId?: string;
+  rtb: boolean;
 }) {
   const [show, setShow] = useState(false);
   const { data } = useQuery({
-    queryKey: ["scenario-history", scenarioId, show],
+    queryKey: ["scenario-history", scenarioId, show, rtb],
     enabled: show,
-    queryFn: async () =>
-      (
-        await supabase
-          .from("test_results")
-          .select("id, run_id, status, criticality, severity, analysis, created_at")
-          .eq("scenario_id", scenarioId)
-          .order("created_at", { ascending: false })
-          .limit(50)
-      ).data ?? [],
+    queryFn: async () => {
+      if (rtb) {
+        const res = await fetchTestsStatusHistory(scenarioId, { limit: 50 });
+        return res.items;
+      }
+      return (
+        (
+          await supabase
+            .from("test_results")
+            .select("id, run_id, status, criticality, severity, analysis, created_at")
+            .eq("scenario_id", scenarioId)
+            .order("created_at", { ascending: false })
+            .limit(50)
+        ).data ?? []
+      );
+    },
   });
   return (
     <div className="w-full">
@@ -433,7 +475,9 @@ function HistoryToggle({
               <span className="mono text-muted-foreground">
                 {new Date(h.created_at).toLocaleString()}
               </span>
-              <span className="flex-1 min-w-0 truncate">{h.analysis || "—"}</span>
+              <span className="flex-1 min-w-0 truncate">
+                {h.analysis || (h.has_analysis ? "Analysis available" : "—")}
+              </span>
               <span className="mono text-muted-foreground">run {h.run_id?.slice(0, 8)}</span>
             </Link>
           ))}
@@ -450,10 +494,12 @@ function RcaEditor({
   trId,
   initial,
   onSave,
+  disabled,
 }: {
   trId: string;
   initial: string;
   onSave: (trId: string, body: string) => void | Promise<void>;
+  disabled?: boolean;
 }) {
   const [val, setVal] = useState(initial);
   return (
@@ -463,8 +509,15 @@ function RcaEditor({
         onChange={(e) => setVal(e.target.value)}
         placeholder="Update RCA / analysis…"
         className="min-h-[60px] flex-1 text-xs"
+        disabled={disabled}
       />
-      <Button size="sm" variant="outline" onClick={() => onSave(trId, val)}>
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={disabled}
+        title={disabled ? NOT_MIGRATED : undefined}
+        onClick={() => onSave(trId, val)}
+      >
         <Save className="h-3 w-3 mr-1" /> Save RCA
       </Button>
     </div>
@@ -472,8 +525,10 @@ function RcaEditor({
 }
 
 function ScenarioKpiTolerancesReadOnly({ scenarioId, scenarioType, results }: { scenarioId: string; scenarioType: string; results?: any[] }) {
+  const rtb = isRtbAuth();
   const { data: script } = useQuery({
     queryKey: ["scenario-tolerances", scenarioId],
+    enabled: !rtb,
     queryFn: async () =>
       (await fetchCanonicalScript(scenarioId, "assertion_spec")).data,
   });

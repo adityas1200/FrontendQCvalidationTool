@@ -1,6 +1,8 @@
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
+import { isRtbAuth } from "@/lib/authMode";
+import { fetchDashboardSummary } from "@/api/dashboard";
 import { AppLayout } from "@/components/AppLayout";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -16,9 +18,30 @@ type Row = {
   overallStatus: string;
 };
 
+const NO_WS = "00000000-0000-0000-0000-000000000000";
+
 export default function Dashboard() {
+  const rtb = isRtbAuth();
+  const [search, setSearch] = useState("");
+  const [wsId, setWsId] = useState("all");
+  const [reportId, setReportId] = useState("all");
+  const [criticality, setCriticality] = useState("all");
+
+  const { data: rtbSummary } = useQuery({
+    queryKey: ["dashboard-summary-rtb", wsId, reportId, criticality, search],
+    enabled: rtb,
+    queryFn: () =>
+      fetchDashboardSummary({
+        workstream_id: wsId !== "all" ? wsId : undefined,
+        report_id: reportId !== "all" ? reportId : undefined,
+        criticality,
+        q: search.trim() || undefined,
+      }),
+  });
+
   const { data: rows } = useQuery<Row[]>({
     queryKey: ["dashboard-scenarios"],
+    enabled: !rtb,
     queryFn: async () => {
       const scenarios =
         (await supabase
@@ -44,8 +67,9 @@ export default function Dashboard() {
     },
   });
 
-  const { data: lastRunByReport } = useQuery<Record<string, string>>({
+  const { data: lastRunByReportSb } = useQuery<Record<string, string>>({
     queryKey: ["dashboard-last-run-by-report"],
+    enabled: !rtb,
     queryFn: async () => {
       const { data } = await supabase
         .from("runs")
@@ -62,21 +86,51 @@ export default function Dashboard() {
     },
   });
 
-  const [search, setSearch] = useState("");
-  const [wsId, setWsId] = useState("all");
-  const [reportId, setReportId] = useState("all");
-  const [criticality, setCriticality] = useState("all");
+  const rtbRows: Row[] = useMemo(() => {
+    if (!rtbSummary) return [];
+    return rtbSummary.scenarios.map((s) => ({
+      scenario: {
+        id: s.id,
+        title: s.title,
+        criticality: s.criticality,
+        type: s.type,
+        report_id: s.report_id,
+        reports: {
+          id: s.report_id,
+          name: s.report_name,
+          workstream_id: s.workstream_id,
+          workstreams: {
+            id: s.workstream_id,
+            name: s.workstream_name,
+          },
+        },
+      },
+      latest: s.latest_result_id
+        ? {
+            id: s.latest_result_id,
+            analysis: s.latest_analysis,
+            criticality: s.latest_criticality,
+          }
+        : null,
+      overallStatus: s.overall_status,
+    }));
+  }, [rtbSummary]);
 
-  const allRows = rows || [];
+  const allRows = rtb ? rtbRows : rows || [];
+  const lastRunByReport = rtb ? rtbSummary?.last_run_by_report || {} : lastRunByReportSb || {};
+  const truncated = rtb ? Boolean(rtbSummary?.truncated) : (rows || []).length >= 2000;
 
   const workstreams = useMemo(() => {
+    if (rtb && rtbSummary) {
+      return rtbSummary.workstreams.map((w) => ({ id: String(w.id), name: w.name }));
+    }
     const m = new Map<string, string>();
     for (const r of allRows) {
       const ws = r.scenario.reports?.workstreams;
       if (ws?.id) m.set(ws.id, ws.name);
     }
     return Array.from(m, ([id, name]) => ({ id, name }));
-  }, [allRows]);
+  }, [allRows, rtb, rtbSummary]);
 
   const reportOpts = useMemo(() => {
     const m = new Map<string, { id: string; name: string; workstream_id: string }>();
@@ -88,6 +142,7 @@ export default function Dashboard() {
   }, [allRows, wsId]);
 
   const all = useMemo(() => {
+    if (rtb) return allRows; // filtered server-side
     const q = search.toLowerCase().trim();
     return allRows.filter((r) => {
       const s = r.scenario;
@@ -105,14 +160,13 @@ export default function Dashboard() {
         r.latest?.analysis?.toLowerCase().includes(q)
       );
     });
-  }, [allRows, search, wsId, reportId, criticality]);
+  }, [allRows, search, wsId, reportId, criticality, rtb]);
 
   const passed = all.filter((r) => r.overallStatus === "pass");
   const failed = all.filter((r) => r.overallStatus === "fail");
   const ran = all.filter((r) => r.latest && r.overallStatus !== "pending");
   const pending = all.filter((r) => !r.latest || r.overallStatus === "pending");
 
-  // workstream rollup of latest-per-scenario
   const wsMap = new Map<string, { id: string; name: string; pass: number; fail: number; total: number }>();
   for (const r of all) {
     const ws = r.scenario.reports?.workstreams;
@@ -123,7 +177,15 @@ export default function Dashboard() {
     if (r.overallStatus === "fail") cur.fail += 1;
     wsMap.set(ws.id, cur);
   }
-  const wsRows = Array.from(wsMap.values()).sort((a, b) => b.fail - a.fail);
+  const wsRows = rtb && rtbSummary
+    ? rtbSummary.workstreams.map((w) => ({
+        id: String(w.id),
+        name: w.name,
+        pass: w.pass,
+        fail: w.fail,
+        total: w.total,
+      }))
+    : Array.from(wsMap.values()).sort((a, b) => b.fail - a.fail);
 
   return (
     <AppLayout>
@@ -131,11 +193,16 @@ export default function Dashboard() {
         <div>
           <h1 className="text-2xl font-bold italic tracking-tight">Dashboard</h1>
           <p className="text-sm text-muted-foreground">Latest status across all test scenarios.</p>
+          {truncated && (
+            <p className="mt-2 text-xs text-amber-700 dark:text-amber-500">
+              Showing the first 2,000 scenarios (result set truncated). Refine filters to narrow the view.
+            </p>
+          )}
         </div>
 
         <div className="flex gap-2 flex-wrap items-center">
           <div className="rounded-md border bg-muted/40 px-3 py-2 text-xs font-semibold text-foreground mono">
-            {all.length} scenarios
+            {rtb && rtbSummary ? rtbSummary.counts.scenarios : all.length} scenarios
           </div>
           <Input
             placeholder="Search scenario, report, workstream, analysis…"
@@ -146,7 +213,7 @@ export default function Dashboard() {
           <Select value={wsId} onValueChange={(v) => { setWsId(v); setReportId("all"); }}>
             <SelectTrigger className="w-48"><SelectValue /></SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">All reports</SelectItem>
+              <SelectItem value="all">All workstreams</SelectItem>
               {workstreams.map((w) => <SelectItem key={w.id} value={w.id}>{w.name}</SelectItem>)}
             </SelectContent>
           </Select>
@@ -169,20 +236,10 @@ export default function Dashboard() {
         </div>
 
         <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-          <Stat label="Total scenarios" value={all.length} tone="info" linkTo="/scenarios" />
-          <Stat
-            label="Passed"
-            value={passed.length}
-            tone="success"
-            linkTo="/scenarios?status=pass"
-          />
-          <Stat
-            label="Failed"
-            value={failed.length}
-            tone="destructive"
-            linkTo="/scenarios?status=fail"
-          />
-          <Stat label="Cases ran" value={ran.length} tone="neutral" linkTo="/scenarios?status=ran" />
+          <Stat label="Total scenarios" value={rtb && rtbSummary ? rtbSummary.counts.scenarios : all.length} tone="info" linkTo="/scenarios" />
+          <Stat label="Passed" value={rtb && rtbSummary ? rtbSummary.counts.passed : passed.length} tone="success" linkTo="/scenarios?status=pass" />
+          <Stat label="Failed" value={rtb && rtbSummary ? rtbSummary.counts.failed : failed.length} tone="destructive" linkTo="/scenarios?status=fail" />
+          <Stat label="Cases ran" value={rtb && rtbSummary ? rtbSummary.counts.ran : ran.length} tone="neutral" linkTo="/scenarios?status=ran" />
         </div>
 
         <Card>
@@ -191,7 +248,12 @@ export default function Dashboard() {
           </CardHeader>
           <CardContent className="space-y-2">
             {wsRows.map((w) => (
-              <WorkstreamRow key={w.id} ws={w} rows={all.filter((r) => r.scenario.reports?.workstream_id === w.id)} lastRunByReport={lastRunByReport || {}} />
+              <WorkstreamRow
+                key={w.id}
+                ws={w}
+                rows={all.filter((r) => String(r.scenario.reports?.workstreams?.id) === String(w.id))}
+                lastRunByReport={lastRunByReport}
+              />
             ))}
             {!wsRows.length && (
               <div className="text-sm text-muted-foreground">No scenarios configured.</div>
@@ -199,9 +261,9 @@ export default function Dashboard() {
           </CardContent>
         </Card>
 
-        {pending.length > 0 && (
+        {(rtb && rtbSummary ? rtbSummary.counts.pending : pending.length) > 0 && (
           <div className="text-xs text-muted-foreground">
-            {pending.length} scenarios have not run yet —{" "}
+            {rtb && rtbSummary ? rtbSummary.counts.pending : pending.length} scenarios have not run yet —{" "}
             <Link to="/scenarios?status=pending" className="text-accent hover:underline">view</Link>
           </div>
         )}
@@ -213,7 +275,6 @@ export default function Dashboard() {
 function WorkstreamRow({ ws, rows, lastRunByReport }: { ws: any; rows: Row[]; lastRunByReport: Record<string, string> }) {
   const [open, setOpen] = useState(true);
   const navigate = useNavigate();
-  // group by report
   const reportMap = new Map<string, { id: string; name: string; pass: number; fail: number; total: number }>();
   for (const r of rows) {
     const rep = r.scenario.reports;
@@ -254,11 +315,8 @@ function WorkstreamRow({ ws, rows, lastRunByReport }: { ws: any; rows: Row[]; la
             const runId = lastRunByReport[r.id];
             const handleClick = (e: React.MouseEvent) => {
               e.preventDefault();
-              if (runId) {
-                navigate(`/runs/${runId}`);
-              } else {
-                toast.error("No runs found for this report yet");
-              }
+              if (runId) navigate(`/runs/${runId}`);
+              else toast.error("No runs found for this report yet");
             };
             return (
               <div key={r.id} className="flex items-center gap-3 px-2 py-1.5 rounded hover:bg-background/60">

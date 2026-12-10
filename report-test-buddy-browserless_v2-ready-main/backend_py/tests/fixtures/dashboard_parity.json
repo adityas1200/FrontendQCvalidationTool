@@ -1,0 +1,78 @@
+{
+  "combos_by_scenario": {
+    "s-pass": [],
+    "s-fail": [],
+    "s-pending": [],
+    "s-multi": [
+      { "id": "c1", "label": "A", "filters": {} },
+      { "id": "c2", "label": "B", "filters": {} }
+    ]
+  },
+  "results_by_scenario": {
+    "s-pass": [
+      {
+        "id": "r1",
+        "scenario_id": "s-pass",
+        "status": "pass",
+        "actual": {},
+        "expected": {},
+        "diff": null,
+        "created_at": "2026-01-02T00:00:00+00:00"
+      }
+    ],
+    "s-fail": [
+      {
+        "id": "r2",
+        "scenario_id": "s-fail",
+        "status": "fail",
+        "actual": {},
+        "expected": {},
+        "diff": null,
+        "created_at": "2026-01-02T00:00:00+00:00"
+      }
+    ],
+    "s-pending": [],
+    "s-multi": [
+      {
+        "id": "r3",
+        "scenario_id": "s-multi",
+        "status": "pass",
+        "actual": { "combo_id": "c1" },
+        "expected": {},
+        "diff": null,
+        "created_at": "2026-01-03T00:00:00+00:00"
+      },
+      {
+        "id": "r4",
+        "scenario_id": "s-multi",
+        "status": "fail",
+        "actual": { "combo_id": "c2" },
+        "expected": {},
+        "diff": null,
+        "created_at": "2026-01-03T01:00:00+00:00"
+      },
+      {
+        "id": "r5",
+        "scenario_id": "s-multi",
+        "status": "pass",
+        "actual": { "combo_id": "c2" },
+        "expected": {},
+        "diff": null,
+        "created_at": "2026-01-01T00:00:00+00:00"
+      }
+    ]
+  },
+  "expected_overall": {
+    "s-pass": "pass",
+    "s-fail": "fail",
+    "s-pending": "pending",
+    "s-multi": "fail"
+  },
+  "expected_counts": {
+    "scenarios": 4,
+    "passed": 1,
+    "failed": 2,
+    "pending": 1,
+    "ran": 3
+  }
+}

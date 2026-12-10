@@ -11,9 +11,52 @@ import {
   localHeadedChannel,
   runOneShotLocalHeadedChrome,
 } from "../_shared/local-headed-chrome.ts";
+import {
+  isCdpSlotWaitTimeout,
+  runOneShotBrowserlessCdp,
+} from "../_shared/browserless-cdp.ts";
 import { logHeadedLaunch } from "../_shared/headed-launch-log.ts";
+import { classifyRuntimePayload } from "../_shared/extraction-outcome.ts";
 
 type Mode = "headed" | "headless";
+
+// #region agent log
+function runtimeDebugLog(
+  hypothesisId: string,
+  location: string,
+  message: string,
+  data: Record<string, unknown> = {},
+) {
+  const payload = {
+    sessionId: "bf0316",
+    runId: String(data.scenario_id || data.runId || "pw-runtime"),
+    hypothesisId,
+    location,
+    message,
+    data,
+    timestamp: Date.now(),
+  };
+  for (const base of ["http://host.docker.internal:7488", "http://127.0.0.1:7488"]) {
+    fetch(`${base}/ingest/99720829-72dc-4540-8f45-720471e8689f`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "bf0316" },
+      body: JSON.stringify(payload),
+    }).catch(() => {});
+  }
+  try {
+    const line = `${JSON.stringify(payload)}\n`;
+    Deno.writeTextFileSync(
+      String(Deno.env.get("RTB_DEBUG_LOG") ||
+        "c:/Users/EKGAH/OneDrive - Bayer/Personal Data/project/frontendQCvalidation/.cursor/debug-bf0316.log"),
+      line,
+      { append: true },
+    );
+  } catch { /* ignore */ }
+  try {
+    console.log(`DBG ${hypothesisId} ${location} ${message} ${JSON.stringify(data).slice(0, 800)}`);
+  } catch { /* ignore */ }
+}
+// #endregion
 
 const DEFAULT_OSS_HOST = "http://127.0.0.1:3000";
 const DEFAULT_CLOUD_HOST = "production-sfo.browserless.io";
@@ -394,8 +437,8 @@ export default async ({ page }) => {
     }).catch(() => false);
     if (hasLoginForm && __creds && __creds.username) {
       if (__creds.loginUrl) await page.goto(__creds.loginUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
-      const userSel = '#Uid, input[placeholder*="user name" i], input[name*="user" i], input[id*="user" i], input[type="text"]';
-      const pwdSel = '#Pwd, input[type="password"], input[placeholder*="password" i]';
+      const userSel = '#username, #Uid, input[placeholder*="user name" i], input[name*="user" i], input[id*="user" i], input[type="text"]';
+      const pwdSel = '#password, #Pwd, input[type="password"], input[placeholder*="password" i]';
       if (typeof page.type === 'function') {
         await page.type(userSel, __creds.username).catch(() => {});
         await page.type(pwdSel, __creds.password || '').catch(() => {});
@@ -607,6 +650,14 @@ export default async (ctx) => {
   return wrapped;
 }
 
+function preferCdpDefault(): boolean {
+  const raw = (Deno.env.get("BROWSERLESS_PREFER_CDP") || "").trim().toLowerCase();
+  if (raw === "false" || raw === "0" || raw === "no") return false;
+  if (raw === "true" || raw === "1" || raw === "yes") return true;
+  // Default on: isolated CDP context matches headed login success better than /function.
+  return true;
+}
+
 async function runOnBrowserless(
   rt: BrowserlessRuntime,
   mode: Mode,
@@ -614,6 +665,8 @@ async function runOnBrowserless(
   creds: any,
   reportUrl?: string,
   filterCombinations: any[] = [],
+  preferCdp: boolean = preferCdpDefault(),
+  meta: { scenario_id?: string | null; side?: "main" | "reference"; job_id?: string | null } = {},
 ) {
   const wrapped = prepareWrappedScript(code, creds, reportUrl, filterCombinations);
 
@@ -678,6 +731,55 @@ async function runOnBrowserless(
     };
   }
 
+  if (preferCdp) {
+    try {
+      console.log(`playwright-runtime: headless via Browserless CDP base=${rt.baseUrl}`);
+      const cdp = await runOneShotBrowserlessCdp({
+        wrappedCode: wrapped,
+        baseUrl: rt.baseUrl,
+        token: rt.token,
+        launchArgs: launchArgList(),
+        viewport: CAPTURE_VIEWPORT,
+        timeoutMs: browserlessTimeoutMs(),
+        meta: {
+          scenario_id: meta.scenario_id ?? null,
+          side: meta.side ?? null,
+          job_id: meta.job_id ?? null,
+        },
+      });
+      // #region agent log
+      runtimeDebugLog("A", "playwright-runtime/index.ts:cdp_ok", "headless CDP path succeeded", {
+        scenario_id: meta.scenario_id ?? null,
+        side: meta.side ?? null,
+        provider: cdp.provider,
+        prefer_cdp: true,
+      });
+      // #endregion
+      return cdp;
+    } catch (e) {
+      const msg = String((e as any)?.message || e);
+      // Suite scrapes set prefer_cdp: true — never fall back to /chromium/function on
+      // slot-wait timeout (shared Chromium state defeats isolation).
+      if (isCdpSlotWaitTimeout(e)) {
+        console.error(`playwright-runtime: ${msg.slice(0, 300)}`);
+        runtimeDebugLog("A", "playwright-runtime/index.ts:cdp_slot_wait_timeout", "CDP slot wait timed out; not falling back", {
+          scenario_id: meta.scenario_id ?? null,
+          side: meta.side ?? null,
+          error: msg.slice(0, 240),
+        });
+        throw e;
+      }
+      console.warn(`playwright-runtime: CDP headless failed, falling back to /function: ${msg.slice(0, 300)}`);
+      // #region agent log
+      runtimeDebugLog("A", "playwright-runtime/index.ts:cdp_fallback", "CDP failed; using /chromium/function", {
+        scenario_id: meta.scenario_id ?? null,
+        side: meta.side ?? null,
+        error: msg.slice(0, 240),
+      });
+      // #endregion
+    }
+  }
+
   const payload = await callBrowserlessFunction(rt, wrapped);
   const data = payload?.data ?? payload;
   const screenshot_b64 = data?.screenshot || null;
@@ -697,12 +799,14 @@ Deno.serve(async (req) => {
       scenario_id?: string;
       code?: string;
       target?: "main" | "reference";
+      prefer_cdp?: boolean;
       filter_combinations?: { label?: string; filters?: Record<string, unknown> }[];
     };
     const mode: Mode = body.mode || "headless";
     const scenario_id = body.scenario_id;
     const code = body.code || "";
     const target = body.target || "main";
+    const preferCdp = typeof body.prefer_cdp === "boolean" ? body.prefer_cdp : preferCdpDefault();
     const filterComboOverride = body.filter_combinations;
 
     const sb = (() => {
@@ -739,6 +843,28 @@ Deno.serve(async (req) => {
     const tgt: "main" | "reference" = target === "reference" ? "reference" : "main";
     const creds = await resolveCreds(sb, scenario_id, tgt);
     const reportUrl = await resolveReportUrl(sb, scenario_id, tgt);
+    // #region agent log
+    {
+      let reportHost = null as string | null;
+      let loginHost = null as string | null;
+      try { reportHost = reportUrl ? new URL(reportUrl).host : null; } catch { /* ignore */ }
+      try { loginHost = creds?.loginUrl ? new URL(creds.loginUrl).host : null; } catch { /* ignore */ }
+      runtimeDebugLog("B", "playwright-runtime/index.ts:resolveCreds", "creds+url resolved for runtime", {
+        scenario_id: scenario_id || null,
+        target: tgt,
+        mode,
+        has_creds: Boolean(creds?.username),
+        username_len: creds?.username ? String(creds.username).length : 0,
+        password_len: creds?.password ? String(creds.password).length : 0,
+        has_login_url: Boolean(creds?.loginUrl),
+        report_host: reportHost,
+        login_host: loginHost,
+        report_is_qa: /mstr-qa/i.test(String(reportHost || "")),
+        report_is_prod: /mstr-prod/i.test(String(reportHost || "")),
+        code_bytes: String(code || "").length,
+      });
+    }
+    // #endregion
     const requestedCombos = (filterComboOverride || [])
       .filter((c) => c && typeof c === "object")
       .map((c, i) => ({
@@ -764,12 +890,41 @@ Deno.serve(async (req) => {
       creds,
       reportUrl,
       filterCombinations,
+      preferCdp,
+      { scenario_id: scenario_id || null, side: tgt, job_id: jobId },
     );
     if (fallbackReason) {
       result.mode = effectiveMode;
       result.requested_mode = mode;
       result.fallback_reason = fallbackReason;
     }
+    // #region agent log
+    {
+      const classified = classifyRuntimePayload(result, { target: tgt });
+      let finalHost = null as string | null;
+      let finalPath = null as string | null;
+      try {
+        const u = classified.url ? new URL(classified.url) : null;
+        finalHost = u?.host || null;
+        finalPath = u?.pathname || null;
+      } catch { /* ignore */ }
+      runtimeDebugLog("A", "playwright-runtime/index.ts:after_run", "runtime finished; auth classification", {
+        scenario_id: scenario_id || null,
+        target: tgt,
+        requested_mode: mode,
+        effective_mode: effectiveMode,
+        provider: (result as any)?.provider || null,
+        extracted_ok: (result as any)?.extracted?.ok,
+        extracted_error: (result as any)?.extracted?.error || null,
+        category: classified.category,
+        auth_failure: classified.auth_failure,
+        auth_error: classified.error,
+        final_host: finalHost,
+        final_path: finalPath,
+        on_login_page: /loginPage/i.test(String(finalPath || "")),
+      });
+    }
+    // #endregion
 
     const executionFailed =
       result?.extracted?.ok === false ||
@@ -793,6 +948,14 @@ Deno.serve(async (req) => {
           last_event: { error: msg },
         }).eq("id", jobId);
       } catch {}
+    }
+    if (isCdpSlotWaitTimeout(e)) {
+      return new Response(JSON.stringify({
+        ok: false,
+        error: "cdp_slot_wait_timeout",
+        message: msg,
+        job_id: jobId,
+      }), { status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
     // Browserless 408 = script exceeded the runtime budget. Return 200 with a
     // structured fallback so the UI shows a friendly message instead of blank screen.

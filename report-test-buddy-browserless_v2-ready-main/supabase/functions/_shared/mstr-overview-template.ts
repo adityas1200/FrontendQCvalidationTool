@@ -298,9 +298,9 @@ export default async ({ page }) => {
   const __detectLoginForm = () => page.evaluate(() => {
     const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
     const hasUserField = !!document.querySelector(
-      'input[placeholder*="user name" i], input[name*="user" i], input[id*="user" i], #Uid'
+      'input[placeholder*="user name" i], input[name*="user" i], input[id*="user" i], #username, #Uid'
     );
-    const hasPwdField = !!document.querySelector('input[type="password"], #Pwd');
+    const hasPwdField = !!document.querySelector('input[type="password"], #password, #Pwd');
     const hasLoginBtn = Array.from(document.querySelectorAll('button, input[type="submit"], div[role="button"], a'))
       .some(el => /log ?in/.test(norm(el.innerText || el.value || '')));
     return hasUserField || hasPwdField || hasLoginBtn;
@@ -314,8 +314,8 @@ export default async ({ page }) => {
       await page.goto(__creds.loginUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
       await __sleep(1000);
     }
-    const __userSel = '#Uid, input[placeholder*="user name" i], input[name*="user" i], input[id*="user" i], input[type="text"]';
-    const __pwdSel  = '#Pwd, input[type="password"], input[placeholder*="password" i]';
+    const __userSel = '#username, #Uid, input[placeholder*="user name" i], input[name*="user" i], input[id*="user" i], input[type="text"]';
+    const __pwdSel  = '#password, #Pwd, input[type="password"], input[placeholder*="password" i]';
     await page.type(__userSel, __creds.username).catch(() => {});
     await page.type(__pwdSel, __creds.password).catch(() => {});
     await page.evaluate((pSel) => {
@@ -419,7 +419,7 @@ export default async ({ page }) => {
           const st = getComputedStyle(el);
           return st.visibility !== 'hidden' && st.display !== 'none';
         };
-        if (document.querySelector('input[type="password"], #Pwd')) return false;
+        if (document.querySelector('input[type="password"], #password, #Pwd')) return false;
         if (document.querySelector('.mstrmojo-DocSelector, [class*="DocSelector"], [class*="FilterPanel" i]')) return true;
         for (const el of Array.from(document.querySelectorAll('label, span, div, td, th, button, a, [role="tab"]'))) {
           if (!isVisible(el)) continue;

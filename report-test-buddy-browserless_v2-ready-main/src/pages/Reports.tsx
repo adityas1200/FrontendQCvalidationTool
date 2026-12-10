@@ -1,6 +1,22 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { invokeFunction } from "@/lib/functions";
+import { isRtbAuth } from "@/lib/authMode";
+import {
+  createScreen,
+  createWorkstream,
+  deleteScreenApi,
+  deleteWorkstreamApi,
+  duplicateScreenApi,
+  duplicateWorkstreamApi,
+  fetchScreenOptions,
+  fetchScreensTree,
+  formatDeleteCounts,
+  patchScreen,
+  patchWorkstream,
+  previewDeleteScreen,
+  previewDeleteWorkstream,
+} from "@/api/screens";
 import { AppLayout } from "@/components/AppLayout";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -18,9 +34,11 @@ import { duplicateReport, duplicateWorkstream } from "@/lib/duplicateEntities";
 import { deleteReport, deleteWorkstream, deleteReportConfirm, deleteWorkstreamConfirm } from "@/lib/deleteEntities";
 import { fetchLatestTestResultsByScenarioIds } from "@/lib/latestTestResults";
 import { useExecutionLocks } from "@/hooks/useExecutionLocks";
+import { ApiError } from "@/api/client";
 
 export default function Reports() {
   const qc = useQueryClient();
+  const rtb = isRtbAuth();
   const [search, setSearch] = useState("");
   const [wsId, setWsId] = useState("all");
   const [exporting, setExporting] = useState(false);
@@ -29,16 +47,37 @@ export default function Reports() {
   const { concurrency, setConcurrency } = useOrchestrateConcurrency();
   const executionLocks = useExecutionLocks();
   const { data: tree } = useQuery({
-    queryKey: ["report-tree"],
+    queryKey: ["report-tree", rtb],
     queryFn: async () => {
+      if (rtb) {
+        const t = await fetchScreensTree({ limit: 2000 });
+        return {
+          ws: t.workstreams,
+          rep: t.screens.map((s) => ({
+            id: s.id,
+            name: s.name,
+            url: s.url,
+            reference_url: s.reference_url,
+            workstream_id: s.workstream_id,
+          })),
+          truncated: t.truncated,
+          statusMap: Object.fromEntries(
+            t.screens.map((s) => [
+              s.id,
+              { pass: s.pass, fail: s.fail, pending: s.pending, total: s.total },
+            ]),
+          ) as Record<string, { pass: number; fail: number; pending: number; total: number }>,
+        };
+      }
       const ws = (await supabase.from("workstreams").select("*").order("name")).data ?? [];
       const rep = (await supabase.from("reports").select("*").order("name")).data ?? [];
-      return { ws, rep };
+      return { ws, rep, truncated: false, statusMap: null as any };
     },
   });
 
-  const { data: statusMap } = useQuery({
+  const { data: statusMapSb } = useQuery({
     queryKey: ["report-status-map"],
+    enabled: !rtb,
     queryFn: async () => {
       const scenarios = (await supabase
         .from("scenarios")
@@ -80,9 +119,11 @@ export default function Reports() {
       return map;
     },
   });
+  const statusMap = rtb ? tree?.statusMap || {} : statusMapSb;
 
   const run = useMutation({
     mutationFn: async (vars: { scope_type: string; scope_id: string }) => {
+      if (rtb) throw new Error("Not migrated yet");
       const { data, error } = await invokeFunction("agent-orchestrate", { ...vars, concurrency });
       if (error) throw error;
       return data;
@@ -164,6 +205,11 @@ export default function Reports() {
           <div>
             <h1 className="text-2xl font-bold italic">Screens</h1>
             <p className="text-sm text-muted-foreground">Report → Screen. Run a full suite at any level.</p>
+            {rtb && tree?.truncated && (
+              <p className="mt-2 text-xs text-amber-700 dark:text-amber-500">
+                Showing the first {tree?.rep?.length ?? 0} screens (result set truncated). Refine filters to narrow the view.
+              </p>
+            )}
           </div>
           <NewReportDialog tree={tree} />
         </div>
@@ -187,13 +233,14 @@ export default function Reports() {
               ))}
             </SelectContent>
           </Select>
-          <ConcurrencySelect unit="screens" value={concurrency} onChange={setConcurrency} disabled={run.isPending} />
+          <ConcurrencySelect unit="screens" value={concurrency} onChange={setConcurrency} disabled={run.isPending || rtb} />
           <Button
             size="sm"
             variant="outline"
             className="border-green-300 bg-green-100 text-green-800 hover:bg-green-200"
-            disabled={exporting}
+            disabled={exporting || rtb}
             onClick={async () => {
+              if (rtb) return;
               setExporting(true);
               try {
                 const counts = await exportScreensToExcel({ workstreamId: wsId, search });
@@ -204,7 +251,7 @@ export default function Reports() {
                 setExporting(false);
               }
             }}
-            title="Download reports, screens, and test cases as Excel"
+            title={rtb ? "Not migrated yet" : "Download reports, screens, and test cases as Excel"}
           >
             {exporting ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <Download className="h-3 w-3 mr-1" />}
             Export Excel
@@ -238,12 +285,14 @@ export default function Reports() {
                       onClick={async () => {
                         setDupingWsId(w.id);
                         try {
-                          const copy = await duplicateWorkstream(w.id);
+                          const copy = rtb
+                            ? await duplicateWorkstreamApi(w.id)
+                            : await duplicateWorkstream(w.id);
                           toast.success(`Duplicated report as "${copy.name}"`);
                           qc.invalidateQueries({ queryKey: ["report-tree"] });
                           qc.invalidateQueries({ queryKey: ["report-status-map"] });
                         } catch (e: any) {
-                          toast.error(e?.message || "Duplicate failed");
+                          toast.error(e instanceof ApiError ? e.code : e?.message || "Duplicate failed");
                         } finally {
                           setDupingWsId(null);
                         }
@@ -267,7 +316,8 @@ export default function Reports() {
                       <Button
                         size="sm"
                         variant="outline"
-                        disabled={run.isPending && run.variables?.scope_id === w.id}
+                        disabled={rtb || (run.isPending && run.variables?.scope_id === w.id)}
+                        title={rtb ? "Not migrated yet" : undefined}
                         onClick={() => run.mutate({ scope_type: "workstream", scope_id: w.id })}
                       >
                         {(run.isPending && run.variables?.scope_id === w.id)
@@ -282,14 +332,20 @@ export default function Reports() {
                       className="text-destructive hover:text-destructive"
                       title="Delete report and every screen, test case, script, and mapping inside it"
                       onClick={async () => {
-                        if (!confirm(deleteWorkstreamConfirm(w.name))) return;
                         try {
-                          await deleteWorkstream(w.id);
+                          let msg = deleteWorkstreamConfirm(w.name);
+                          if (rtb) {
+                            const prev = await previewDeleteWorkstream(w.id);
+                            msg = `${msg}\n\nWill remove: ${formatDeleteCounts(prev.counts)}`;
+                          }
+                          if (!confirm(msg)) return;
+                          if (rtb) await deleteWorkstreamApi(w.id);
+                          else await deleteWorkstream(w.id);
                           toast.success("Report deleted");
                           qc.invalidateQueries({ queryKey: ["report-tree"] });
                           qc.invalidateQueries({ queryKey: ["report-status-map"] });
                         } catch (e: any) {
-                          toast.error(e?.message || "Delete failed");
+                          toast.error(e instanceof ApiError ? e.code : e?.message || "Delete failed");
                         }
                       }}
                     >
@@ -303,6 +359,7 @@ export default function Reports() {
                       key={r.id}
                       r={r}
                       stats={statusMap?.[r.id]}
+                      agentsBlocked={rtb}
                       onRun={() => run.mutate({ scope_type: "report", scope_id: r.id })}
                       running={
                         (run.isPending && run.variables?.scope_id === r.id) ||
@@ -348,12 +405,20 @@ function WorkstreamEditDialog({
     if (!workstream) return;
     const trimmed = name.trim();
     if (!trimmed) return toast.error("Report name is required");
-    const { error } = await supabase.from("workstreams").update({ name: trimmed }).eq("id", workstream.id);
-    if (error) return toast.error(error.message);
-    toast.success("Report renamed");
-    qc.invalidateQueries({ queryKey: ["report-tree"] });
-    qc.invalidateQueries({ queryKey: ["ws"] });
-    onOpenChange(false);
+    try {
+      if (isRtbAuth()) {
+        await patchWorkstream(workstream.id, { name: trimmed });
+      } else {
+        const { error } = await supabase.from("workstreams").update({ name: trimmed }).eq("id", workstream.id);
+        if (error) return toast.error(error.message);
+      }
+      toast.success("Report renamed");
+      qc.invalidateQueries({ queryKey: ["report-tree"] });
+      qc.invalidateQueries({ queryKey: ["ws"] });
+      onOpenChange(false);
+    } catch (e: any) {
+      toast.error(e instanceof ApiError ? e.code : e?.message || "Rename failed");
+    }
   };
 
   return (
@@ -381,33 +446,56 @@ function WorkstreamEditDialog({
   );
 }
 
-function ReportRow({ r, stats, onRun, running }: { r: any; stats?: { pass: number; fail: number; pending: number; total: number }; onRun: () => void; running?: boolean }) {
+function ReportRow({
+  r,
+  stats,
+  onRun,
+  running,
+  agentsBlocked,
+}: {
+  r: any;
+  stats?: { pass: number; fail: number; pending: number; total: number };
+  onRun: () => void;
+  running?: boolean;
+  agentsBlocked?: boolean;
+}) {
   const qc = useQueryClient();
+  const rtb = isRtbAuth();
   const [edit, setEdit] = useState(false);
   const [duping, setDuping] = useState(false);
   const { data: tree } = useQuery({
-    queryKey: ["report-tree"],
+    queryKey: ["report-tree", rtb],
     queryFn: async () => {
+      if (rtb) {
+        const t = await fetchScreensTree({ limit: 2000 });
+        return { ws: t.workstreams, rep: t.screens };
+      }
       const ws = (await supabase.from("workstreams").select("*").order("name")).data ?? [];
       const rep = (await supabase.from("reports").select("*").order("name")).data ?? [];
       return { ws, rep };
     },
   });
   const del = async () => {
-    if (!confirm(deleteReportConfirm(r.name))) return;
     try {
-      await deleteReport(r.id);
+      let msg = deleteReportConfirm(r.name);
+      if (rtb) {
+        const prev = await previewDeleteScreen(r.id);
+        msg = `${msg}\n\nWill remove: ${formatDeleteCounts(prev.counts)}`;
+      }
+      if (!confirm(msg)) return;
+      if (rtb) await deleteScreenApi(r.id);
+      else await deleteReport(r.id);
       toast.success("Screen deleted");
       qc.invalidateQueries({ queryKey: ["report-tree"] });
       qc.invalidateQueries({ queryKey: ["report-status-map"] });
     } catch (e: any) {
-      toast.error(e?.message || "Delete failed");
+      toast.error(e instanceof ApiError ? e.code : e?.message || "Delete failed");
     }
   };
   const dup = async () => {
     setDuping(true);
     try {
-      const copy = await duplicateReport(r.id);
+      const copy = rtb ? await duplicateScreenApi(r.id) : await duplicateReport(r.id);
       toast.success(`Duplicated as "${copy.name}"`);
       qc.invalidateQueries({ queryKey: ["report-tree"] });
       qc.invalidateQueries({ queryKey: ["report-status-map"] });
@@ -439,8 +527,8 @@ function ReportRow({ r, stats, onRun, running }: { r: any; stats?: { pass: numbe
         size="sm"
         variant="ghost"
         onClick={onRun}
-        disabled={running}
-        title={running ? "This screen is already running" : "Run screen"}
+        disabled={running || agentsBlocked}
+        title={agentsBlocked ? "Not migrated yet" : running ? "This screen is already running" : "Run screen"}
       >
         {running
           ? <><Loader2 className="h-3 w-3 mr-1 animate-spin" /> Running</>
@@ -474,6 +562,7 @@ export function ReportDialog({
   onOpenChange: (v: boolean) => void;
 }) {
   const qc = useQueryClient();
+  const rtb = isRtbAuth();
   const isEdit = !!report;
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
@@ -497,43 +586,93 @@ export function ReportDialog({
     setTplId(report?.default_sql_template_id || "");
   }, [open, report]);
 
+  const { data: options } = useQuery({
+    queryKey: ["screen-options", rtb],
+    enabled: open && rtb,
+    queryFn: () => fetchScreenOptions(),
+  });
   const { data: creds } = useQuery({
     queryKey: ["cred-profiles"],
     queryFn: async () => (await supabase.from("credential_profiles").select("id,name,username").order("name")).data ?? [],
-    enabled: open,
+    enabled: open && !rtb,
   });
   const { data: warehouses } = useQuery({
     queryKey: ["wh-connectors"],
     queryFn: async () => (await supabase.from("warehouse_connectors").select("id,name,kind").order("created_at", { ascending: false })).data ?? [],
-    enabled: open,
+    enabled: open && !rtb,
   });
   const { data: tpls } = useQuery({
     queryKey: ["sql-templates-bind"],
     queryFn: async () => (await supabase.from("sql_templates").select("id,name,scope").order("name")).data ?? [],
-    enabled: open,
+    enabled: open && !rtb,
+  });
+  const credList = rtb ? options?.credentials ?? [] : creds ?? [];
+  const whList = rtb ? options?.warehouses ?? [] : warehouses ?? [];
+  const rawTpls = rtb ? options?.sql_templates ?? [] : tpls ?? [];
+  // 3c: project templates, or report-scoped templates for this screen (edit only).
+  const tplList = rawTpls.filter((t: any) => {
+    const scope = String(t.scope || "project").toLowerCase();
+    if (scope === "project") return true;
+    if (scope === "report" && isEdit && report?.id && t.report_id === report.id) return true;
+    return false;
   });
 
   const save = async () => {
     if (!wsId) return toast.error("Report is required");
     if (!name || !url) return toast.error("Name and URL are required");
-    const payload = {
-      name,
-      url,
-      reference_url: refUrl || null,
-      workstream_id: wsId,
-      credential_profile_id: credId || null,
-      reference_credential_profile_id: refCredId || null,
-      warehouse_connector_id: whId || null,
-      default_sql_template_id: tplId || null,
-    } as any;
-    const { error } = isEdit
-      ? await supabase.from("reports").update(payload).eq("id", report.id)
-      : await supabase.from("reports").insert(payload);
-    if (error) return toast.error(error.message);
-    toast.success(isEdit ? "Screen updated" : "Screen added");
-    onOpenChange(false);
-    qc.invalidateQueries({ queryKey: ["report-tree"] });
-    if (isEdit) qc.invalidateQueries({ queryKey: ["report", report.id] });
+    try {
+      if (rtb) {
+        if (isEdit) {
+          await patchScreen(report.id, {
+            name,
+            url,
+            workstream_id: wsId,
+            reference_url: refUrl || null,
+            clear_reference_url: !refUrl,
+            credential_profile_id: credId || undefined,
+            clear_credential_profile: !credId,
+            reference_credential_profile_id: refCredId || undefined,
+            clear_reference_credential_profile: !refCredId,
+            warehouse_connector_id: whId || undefined,
+            clear_warehouse_connector: !whId,
+            default_sql_template_id: tplId || undefined,
+            clear_default_sql_template: !tplId,
+          });
+        } else {
+          await createScreen({
+            name,
+            url,
+            reference_url: refUrl || null,
+            workstream_id: wsId,
+            credential_profile_id: credId || null,
+            reference_credential_profile_id: refCredId || null,
+            warehouse_connector_id: whId || null,
+            default_sql_template_id: tplId || null,
+          });
+        }
+      } else {
+        const payload = {
+          name,
+          url,
+          reference_url: refUrl || null,
+          workstream_id: wsId,
+          credential_profile_id: credId || null,
+          reference_credential_profile_id: refCredId || null,
+          warehouse_connector_id: whId || null,
+          default_sql_template_id: tplId || null,
+        } as any;
+        const { error } = isEdit
+          ? await supabase.from("reports").update(payload).eq("id", report.id)
+          : await supabase.from("reports").insert(payload);
+        if (error) return toast.error(error.message);
+      }
+      toast.success(isEdit ? "Screen updated" : "Screen added");
+      onOpenChange(false);
+      qc.invalidateQueries({ queryKey: ["report-tree"] });
+      if (isEdit) qc.invalidateQueries({ queryKey: ["report", report.id] });
+    } catch (e: any) {
+      toast.error(e instanceof ApiError ? e.code : e?.message || "Save failed");
+    }
   };
 
   const openCredsTab = () => {
@@ -554,15 +693,26 @@ export function ReportDialog({
                 if (v === "__add_new__") {
                   const name = window.prompt("New report name:")?.trim();
                   if (!name) return;
-                  const { data, error } = await supabase
-                    .from("workstreams")
-                    .insert({ name })
-                    .select("id")
-                    .single();
-                  if (error) return toast.error(error.message);
-                  toast.success("Report created");
-                  qc.invalidateQueries({ queryKey: ["report-tree"] });
-                  setWsId(data!.id as string);
+                  try {
+                    if (rtb) {
+                      const created = await createWorkstream({ name });
+                      toast.success("Report created");
+                      qc.invalidateQueries({ queryKey: ["report-tree"] });
+                      setWsId(created.id);
+                    } else {
+                      const { data, error } = await supabase
+                        .from("workstreams")
+                        .insert({ name })
+                        .select("id")
+                        .single();
+                      if (error) return toast.error(error.message);
+                      toast.success("Report created");
+                      qc.invalidateQueries({ queryKey: ["report-tree"] });
+                      setWsId(data!.id as string);
+                    }
+                  } catch (e: any) {
+                    toast.error(e instanceof ApiError ? e.code : e?.message || "Create failed");
+                  }
                   return;
                 }
                 setWsId(v);
@@ -605,7 +755,7 @@ export function ReportDialog({
                 <SelectTrigger><SelectValue placeholder="— Select credentials —" /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="__none__">— None —</SelectItem>
-                  {(creds || []).map((c: any) => (
+                  {credList.map((c: any) => (
                     <SelectItem key={c.id} value={c.id}>{c.name}{c.username ? ` · ${c.username}` : ""}</SelectItem>
                   ))}
                   <SelectItem value="__add_new__" className="text-primary">
@@ -627,7 +777,7 @@ export function ReportDialog({
                 <SelectTrigger><SelectValue placeholder="— Select credentials —" /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="__none__">— None —</SelectItem>
-                  {(creds || []).map((c: any) => (
+                  {credList.map((c: any) => (
                     <SelectItem key={c.id} value={c.id}>{c.name}{c.username ? ` · ${c.username}` : ""}</SelectItem>
                   ))}
                   <SelectItem value="__add_new__" className="text-primary">
@@ -654,8 +804,8 @@ export function ReportDialog({
                   <SelectTrigger><SelectValue placeholder="— Select warehouse —" /></SelectTrigger>
                   <SelectContent>
                     <SelectItem value="__none__">— None —</SelectItem>
-                    {(warehouses || []).map((c: any) => (
-                      <SelectItem key={c.id} value={c.id}>{c.name} · {c.kind}</SelectItem>
+                    {whList.map((c: any) => (
+                      <SelectItem key={c.id} value={c.id}>{c.name}{c.kind ? ` · ${c.kind}` : ""}</SelectItem>
                     ))}
                     <SelectItem value="__add_new__" className="text-primary">
                       <span className="inline-flex items-center gap-1"><Plus className="h-3 w-3" />Add New Warehouse<ExternalLink className="h-3 w-3 ml-1" /></span>
@@ -673,7 +823,7 @@ export function ReportDialog({
                   <SelectTrigger><SelectValue placeholder="— Select SQL template —" /></SelectTrigger>
                   <SelectContent>
                     <SelectItem value="__none__">— None —</SelectItem>
-                    {(tpls || []).map((t: any) => (
+                    {tplList.map((t: any) => (
                       <SelectItem key={t.id} value={t.id}>{t.name} · {t.scope}</SelectItem>
                     ))}
                   </SelectContent>

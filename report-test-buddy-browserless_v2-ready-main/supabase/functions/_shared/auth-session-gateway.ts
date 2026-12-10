@@ -1,16 +1,21 @@
 // Gateway wrapper around playwright-runtime: load/save MicroStrategy sessions
 // keyed by credential profile. playwright-runtime itself is left unchanged.
+// SUITE_AUTH_MODE=zip → zip wrap + zip login prepare + force fresh (reused:false).
+// SUITE_AUTH_MODE=current → warm reuse + sessionLooksCold + neutralizeFreshSessionWipe.
+// Cold/fresh logins are always serialized per credential profile (one at a time).
 
 import { getSupabaseForRequest } from "./auth.ts";
 import { fetchCanonicalScript } from "./canonical-script.ts";
 import { authSessionLog } from "./auth-session-log.ts";
 import { parse } from "npm:acorn@^8.15.0";
-import { prepareReportExecution } from "./report-login-safety.ts";
+import { prepareReportExecutionForAuth } from "./report-login-safety.ts";
+import { resolveSuiteAuthMode } from "./suite-auth-mode.ts";
 import {
   clearAuthSession,
   extractionLooksUnusable,
   loadAuthSession,
   saveAuthSession,
+  sessionLooksCold,
   shouldClearAuthSession,
   shouldRetryAuthSessionFresh,
   shouldSaveAuthSession,
@@ -24,6 +29,27 @@ import {
 } from "./auth-session-wrap.ts";
 
 type Handler = (req: Request) => Response | Promise<Response>;
+
+/** Per credential-profile chain: serialize cold/fresh MSTR logins (never overlap). */
+const coldLoginChains = new Map<string, Promise<unknown>>();
+
+async function withColdLoginGuard<T>(
+  profileId: string | null,
+  cold: boolean,
+  fn: () => Promise<T>,
+  meta: { scenario_id?: string; target?: string } = {},
+): Promise<T> {
+  if (!profileId || !cold) return fn();
+  const prev = coldLoginChains.get(profileId) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  coldLoginChains.set(profileId, run.then(() => undefined, () => undefined));
+  authSessionLog("auth_session_cold_login_serialized", {
+    profile: profileId,
+    scenario_id: meta.scenario_id || null,
+    target: meta.target || null,
+  });
+  return run;
+}
 
 function asReportRow(reports: unknown): Record<string, any> {
   if (!reports) return {};
@@ -105,9 +131,6 @@ function diagFields(
     profile: profileId,
     target,
     scenario_id: scenarioId || null,
-    // Logging limitation: run_id / report_id / combo_id / retry number are not
-    // present on the playwright-runtime request body without changing orchestrate
-    // or playwright-runtime (out of scope).
     reused,
     extracted_ok: shape.extracted_ok,
     extracted_error: shape.error,
@@ -132,15 +155,37 @@ export function withPlaywrightAuthSession(handler: Handler): Handler {
       return await handler(req);
     }
 
+    const suiteAuthMode = resolveSuiteAuthMode(body);
     const scenarioId = typeof body.scenario_id === "string" ? body.scenario_id : undefined;
     const target: "main" | "reference" = body.target === "reference" ? "reference" : "main";
-    const code = typeof body.code === "string" ? prepareReportExecution(body.code, parse) : "";
+    const code = typeof body.code === "string"
+      ? prepareReportExecutionForAuth(body.code, parse, suiteAuthMode)
+      : "";
     const profileId = await resolveCredentialProfileId(req, scenarioId, target);
 
     let storageState = null;
-    if (profileId) {
+    if (suiteAuthMode === "zip") {
+      // Zip parity: never inject a warm session for suite scrapes (reused:false).
+      if (profileId) {
+        authSessionLog("auth_session_zip_force_fresh", {
+          target,
+          profile: profileId,
+          scenario_id: scenarioId || null,
+          suite_auth_mode: "zip",
+        });
+      }
+      storageState = null;
+    } else if (profileId) {
       storageState = await loadAuthSession(profileId);
-      if (storageState) {
+      if (storageState && sessionLooksCold(storageState)) {
+        authSessionLog("auth_session_treated_cold", {
+          target,
+          profile: profileId,
+          scenario_id: scenarioId || null,
+          reason: "expired_or_invalid_cookies",
+        });
+        storageState = null;
+      } else if (storageState) {
         authSessionLog("auth_session_reuse", {
           target,
           profile: profileId,
@@ -156,28 +201,37 @@ export function withPlaywrightAuthSession(handler: Handler): Handler {
       });
     }
 
-    const wrappedCode = code ? wrapCodeWithAuthSession(code, storageState) : code;
+    const initialCold = suiteAuthMode === "zip"
+      ? true
+      : sessionLooksCold(storageState);
+    const wrappedCode = code
+      ? wrapCodeWithAuthSession(code, storageState, suiteAuthMode)
+      : code;
     if (code && wrappedCode !== code) {
       authSessionLog("auth_session_wrap", {
         target,
         profile: profileId,
         reused: Boolean(storageState),
+        cold: initialCold,
+        suite_auth_mode: suiteAuthMode,
         code_bytes: wrappedCode.length,
         scenario_id: scenarioId || null,
       });
     }
 
     let reused = Boolean(storageState);
-    let attempt = await invokePlaywright(handler, req, body, wrappedCode);
+    let attempt = await withColdLoginGuard(
+      profileId,
+      initialCold,
+      () => invokePlaywright(handler, req, body, wrappedCode),
+      { scenario_id: scenarioId, target },
+    );
     let authAttempt = 1;
-    // Bound: at most one reuse→fresh retry, plus one extra fresh retry when the
-    // first attempt was already fresh (TTL miss / cleared session) but still
-    // landed on the login page. Never retry indefinitely.
     const AUTH_FRESH_RETRY_MAX = 2;
 
-    // Clear + fresh-login ONLY on explicit auth failure evidence.
-    // Generic empty/partial KPI extraction must preserve the reusable session so
-    // later Brand scenarios are not forced into fresh login.
+    const landedCold = suiteAuthMode === "current"
+      ? sessionLooksCold(null, attempt.payload)
+      : false;
     if (profileId && reused && attempt.payload && shouldRetryAuthSessionFresh(attempt.payload)) {
       authSessionLog("auth_session_reuse_miss_retry_fresh", {
         ...diagFields(profileId, target, scenarioId, true, attempt.payload),
@@ -185,10 +239,19 @@ export function withPlaywrightAuthSession(handler: Handler): Handler {
         session_action: "clear_and_fresh_login",
         attempt: authAttempt + 1,
         max_attempts: AUTH_FRESH_RETRY_MAX,
+        cold_from_login_page: landedCold,
+        suite_auth_mode: suiteAuthMode,
       });
       await clearAuthSession(profileId, "auth_failure_reuse_miss");
-      const freshWrapped = code ? wrapCodeWithAuthSession(code, null) : code;
-      attempt = await invokePlaywright(handler, req, body, freshWrapped);
+      const freshWrapped = code
+        ? wrapCodeWithAuthSession(code, null, suiteAuthMode)
+        : code;
+      attempt = await withColdLoginGuard(
+        profileId,
+        true,
+        () => invokePlaywright(handler, req, body, freshWrapped),
+        { scenario_id: scenarioId, target },
+      );
       reused = false;
       authAttempt += 1;
     } else if (
@@ -206,7 +269,6 @@ export function withPlaywrightAuthSession(handler: Handler): Handler {
       });
     }
 
-    // Fresh-from-start (or after reuse-miss) still on login → one bounded retry.
     if (
       profileId &&
       !reused &&
@@ -220,16 +282,28 @@ export function withPlaywrightAuthSession(handler: Handler): Handler {
         session_action: "clear_and_fresh_login",
         attempt: authAttempt + 1,
         max_attempts: AUTH_FRESH_RETRY_MAX,
+        cold_from_login_page: suiteAuthMode === "current"
+          ? sessionLooksCold(null, attempt.payload)
+          : false,
+        suite_auth_mode: suiteAuthMode,
       });
       await clearAuthSession(profileId, "auth_failure_fresh_retry");
-      const freshWrapped = code ? wrapCodeWithAuthSession(code, null) : code;
-      attempt = await invokePlaywright(handler, req, body, freshWrapped);
+      const freshWrapped = code
+        ? wrapCodeWithAuthSession(code, null, suiteAuthMode)
+        : code;
+      attempt = await withColdLoginGuard(
+        profileId,
+        true,
+        () => invokePlaywright(handler, req, body, freshWrapped),
+        { scenario_id: scenarioId, target },
+      );
       authAttempt += 1;
     }
 
     if (attempt.payload && typeof attempt.payload === "object") {
       (attempt.payload as any).auth_session_attempts = authAttempt;
       (attempt.payload as any).auth_session_reused = reused;
+      (attempt.payload as any).suite_auth_mode = suiteAuthMode;
     }
 
     if (!attempt.payload) {
@@ -264,12 +338,10 @@ export function withPlaywrightAuthSession(handler: Handler): Handler {
             cookie_count: cookieCount,
             session_preserved: true,
             session_saved: true,
-            // configured KPI count unavailable without orchestrator changes
             configured_count: null,
           });
         }
       } else {
-        // Shape fields (partial/unusable/counts) already in diagFields — avoid a second event.
         authSessionLog("auth_session_not_saved", {
           ...diagFields(profileId, target, scenarioId, reused, payload),
           cookie_count: cookieCount,
@@ -284,6 +356,7 @@ export function withPlaywrightAuthSession(handler: Handler): Handler {
     const cleaned = stripCapturedStorageState(payload);
     cleaned.auth_session_reused = reused;
     cleaned.auth_session_attempts = authAttempt;
+    cleaned.suite_auth_mode = suiteAuthMode;
 
     return new Response(JSON.stringify(cleaned), {
       status: attempt.status,

@@ -1,0 +1,4 @@
+﻿services:
+  backend:
+    environment:
+      SNOWFLAKE_SSO_URL: http://host.docker.internal:8002
