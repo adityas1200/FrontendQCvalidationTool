@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { deriveStoredResultStatus } from "./kpi-values";
+import { deriveStoredResultStatus, unwrapStoredValues } from "./kpi-values";
 import { deriveExecutionOutcome, outcomeStatus } from "../../supabase/functions/_shared/execution-status";
 
 /**
@@ -65,5 +65,93 @@ describe("pending vs pass when reference dumps extra keys", () => {
       { actual, expected, status: undefined },
       "pass",
     ))).toBe("pass");
+  });
+});
+
+describe("results_by_id nested actual.values must not become phantom KPIs", () => {
+  const actual = {
+    values: {
+      results_by_id: {
+        "cdecb0e9-500b-4970-8c24-9efcfd365cf8": {
+          Frequency: 2.9,
+          "TRx Total": 7083,
+          diagnostics: { ok: true },
+        },
+      },
+      "Area: AA - East Region: Total Territory: Total Time Bucket: QTD": {
+        Frequency: 2.9,
+        "TRx Total": 7083,
+      },
+    },
+  };
+  const expected = {
+    Frequency: 2.9,
+    "TRx Total": 7083,
+    values: { Frequency: 2.9 },
+  };
+
+  it("unwrap flattens results_by_id and drops combo-label / noise keys", () => {
+    const map = unwrapStoredValues(actual);
+    expect(Object.keys(map).sort()).toEqual(["Frequency", "TRx Total"].sort());
+    expect(map.Frequency).toBe(2.9);
+    expect(map["results_by_id"]).toBeUndefined();
+  });
+
+  it("deriveStoredResultStatus is pass despite stale pending + nested maps", () => {
+    expect(deriveStoredResultStatus({
+      actual,
+      expected,
+      fallbackStatus: "pending",
+    })).toBe("pass");
+  });
+});
+
+describe("main-only extract (actual without expected)", () => {
+  it("deriveStoredResultStatus is pending, not fail/pass", () => {
+    expect(deriveStoredResultStatus({
+      actual: { values: { "NBRx Total": 1871 } },
+      expected: { source: "manual_headless", values: {} },
+      spec: { kpi_tolerances: { "NBRx Total": { value: 0, unit: "pct", op: "eq" } } },
+      fallbackStatus: "pass",
+    })).toBe("pending");
+  });
+});
+
+describe("Sync flattens nested actual.values for Runs", () => {
+  it("buildSyncRows rewrites results_by_id nests into flat KPI values", async () => {
+    const { buildSyncRows } = await import("./resultSync");
+    const label = "Area: AA - East Region: Total Territory: Total Time Bucket: QTD";
+    const previous = [{
+      id: "r1",
+      status: "pending",
+      actual: {
+        combo_id: "c1",
+        filter: label,
+        requested_filters: {},
+        values: {
+          results_by_id: { c1: { "NBRx Total": 1871, Frequency: 2.9 } },
+          [label]: { "NBRx Total": 1871, Frequency: 2.9 },
+        },
+      },
+      expected: {
+        combo_id: "c1",
+        values: { "NBRx Total": 1871 },
+        "NBRx Total": 1871,
+        Frequency: 2.9,
+      },
+    }];
+    const rows = buildSyncRows(
+      "run",
+      "scenario",
+      [{ id: "c1", label, filters: {} }],
+      // Tolerance-only Sync: no live actual — must still flatten stored nests.
+      [{ combo: { id: "c1" }, expectedUpdated: true, expectedMap: { "NBRx Total": 1871 }, status: "pass" }],
+      { "NBRx Total": { value: 0, unit: "pct", op: "eq" } },
+      previous,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].actual.values).toEqual({ Frequency: 2.9, "NBRx Total": 1871 });
+    expect(rows[0].actual.values.results_by_id).toBeUndefined();
+    expect(rows[0].status).toBe("pass");
   });
 });

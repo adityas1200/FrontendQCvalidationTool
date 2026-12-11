@@ -13,6 +13,8 @@ build/
 
 # Persisted Browserless/Playwright login sessions (cookies) — never commit
 .auth-sessions/
+# Local Python artifacts, spike inputs/outputs, sealed auth sessions — never commit
+backend_py/.data/
 
 # Logs
 logs/

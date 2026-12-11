@@ -1,0 +1,18 @@
+{
+  "input": {
+    "extracted": {
+      "result": {
+        "Team / Brand": {
+          "NRx": 1
+        },
+        "Team / Brand2": {
+          "TRx": 2
+        }
+      }
+    }
+  },
+  "expected": {
+    "NRx": 1,
+    "TRx": 2
+  }
+}

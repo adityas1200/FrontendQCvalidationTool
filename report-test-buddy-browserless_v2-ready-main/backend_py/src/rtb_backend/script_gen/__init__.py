@@ -1,0 +1,1 @@
+"""Deno-parity MSTR script generation (#9b)."""

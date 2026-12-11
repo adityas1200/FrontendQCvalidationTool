@@ -11,14 +11,16 @@ export const KPI_VALUE_NOISE = new Set([
   "extractvia", "firstcol0", "selectedgrain", "timegrainclick", "grainretries",
   "headers", "periods", "missing", "unparsedperiods", "consecutive", "trenderror",
   "timegrain", "grains", "navigation", "tabledatarejected",
-  // Keep this aligned with KPI_META_KEYS in ScenarioDetail.tsx. When the two drift,
-  // the Runs page renders bookkeeping fields (time_bucket, area, region, ...) as
-  // phantom KPI rows that sit at "pending" and drag the overall result to fail,
-  // while the Latest result tab -- which filters them -- shows pass.
+  // Keep this aligned with KPI_META_KEYS / isKpiNoiseKey in extractKpisFromRun.ts.
+  // When the two drift, the Runs page renders bookkeeping fields (time_bucket,
+  // results_by_id, area, region, ...) as phantom KPI rows that sit at "pending"
+  // and drag the overall result to pending/fail, while the Latest result tab —
+  // which filters them — shows pass.
   "timebucket", "area", "region", "territory", "charttitle", "mstrerrordismissed",
   "dossierready", "timegrainretry", "via", "role", "nth", "selector", "locator",
   "snapshot", "clicked", "opened", "option", "clickedtext", "jobid",
   "provider", "screenshotb64", "liveurl", "requestedmode", "fallbackreason",
+  "resultsbyid", "diagnostics", "onscreenselection", "kpidisplay",
 ]);
 
 export function normKpiKey(k: string) {
@@ -36,14 +38,65 @@ export function isKpiValueNoise(k: string) {
   return normalized.endsWith("gridready");
 }
 
+/** Flatten playwright `results_by_id` / combo-keyed maps into a single KPI leaf map. */
+function flattenNestedResultMaps(map: Record<string, any>): Record<string, any> {
+  const out: Record<string, any> = {};
+  for (const block of Object.values(map)) {
+    if (!block || typeof block !== "object" || Array.isArray(block)) continue;
+    for (const [k, v] of Object.entries(block)) {
+      if (isKpiValueNoise(k)) continue;
+      // Skip nested objects (diagnostics, locators, …); keep scalars / arrays / tables.
+      if (v !== null && typeof v === "object" && !Array.isArray(v) && !isStoredTableValue(v)) continue;
+      if (out[k] === undefined) out[k] = v;
+    }
+  }
+  return out;
+}
+
+function isNestedComboOrResultMapKey(k: string, v: unknown): boolean {
+  if (normKpiKey(k) === "resultsbyid") return true;
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  // Combo labels from filter matrix (e.g. "Area: AA - East Region: Total …").
+  if (/:\s/.test(k) && /(area|region|territory|time\s*bucket|filter)/i.test(k)) return true;
+  return false;
+}
+
 export function unwrapStoredValues(side: any): Record<string, any> {
   if (!side || typeof side !== "object") return {};
-  const raw = (side.values && typeof side.values === "object" && !Array.isArray(side.values))
+  const fromValues = (side.values && typeof side.values === "object" && !Array.isArray(side.values))
     ? side.values
-    : side;
+    : null;
+  let raw: Record<string, any> = fromValues ? { ...fromValues } : { ...side };
+
+  // Prefer results_by_id (canonical combo map) over sibling combo-label keys.
+  if (raw.results_by_id && typeof raw.results_by_id === "object" && !Array.isArray(raw.results_by_id)) {
+    raw = flattenNestedResultMaps(raw.results_by_id as Record<string, any>);
+  } else {
+    const nestedEntries = Object.entries(raw).filter(([k, v]) => isNestedComboOrResultMapKey(k, v));
+    const nonNoiseKeys = Object.keys(raw).filter((k) => !isKpiValueNoise(k));
+    if (nestedEntries.length && nestedEntries.length === nonNoiseKeys.length) {
+      const merged: Record<string, any> = {};
+      for (const [, block] of nestedEntries) {
+        Object.assign(merged, flattenNestedResultMaps({ _: block as Record<string, any> }));
+      }
+      raw = merged;
+    }
+  }
+
+  // Sync often spreads full KPI evidence at the top level, then overwrites
+  // `values` with a partial map. Merge top-level scalars so those KPIs are not lost.
+  if (fromValues) {
+    for (const [k, v] of Object.entries(side)) {
+      if (k === "values" || isKpiValueNoise(k)) continue;
+      if (v !== null && typeof v === "object" && !Array.isArray(v) && !isStoredTableValue(v)) continue;
+      if (raw[k] === undefined) raw[k] = v;
+    }
+  }
+
   const out: Record<string, any> = {};
   for (const [k, v] of Object.entries(raw)) {
     if (isKpiValueNoise(k)) continue;
+    if (isNestedComboOrResultMapKey(k, v)) continue;
     out[k] = v;
   }
   return out;
@@ -411,7 +464,16 @@ export function deriveStoredResultRows({
   // A payload error always fails the result, but the values that were
   // extracted are still shown alongside the error.
   const payloadError = !!(firstPayloadError(actual) || firstPayloadError(expected) || executionErrors(actual).length || executionErrors(expected).length);
-  const contractStatus = (comparison: StoredResultStatus) => outcomeStatus(deriveExecutionOutcome({ status: fallbackStatus, actual, expected }, comparison));
+  // Stale DB/comparison `pending` is not execution evidence. Latest result and
+  // Sync already clear it so a completed KPI compare can show pass/fail; Runs /
+  // StoredResultTable must do the same or they stay pending forever after Sync
+  // wrote status=pending (e.g. while a phantom results_by_id row was unresolved).
+  const contractStatus = (comparison: StoredResultStatus) =>
+    outcomeStatus(deriveExecutionOutcome({
+      status: fallbackStatus === "pending" ? undefined : fallbackStatus,
+      actual,
+      expected,
+    }, comparison));
   if (payloadError) fallbackStatus = "fail";
   if (payloadError && String(scenarioType || "").toLowerCase() === "trend") {
     return { rows: [], status: "fail", derived: true };
@@ -485,10 +547,16 @@ export function deriveStoredResultRows({
   if (!rows.length) return { rows, status: contractStatus(payloadError ? "fail" : toStoredStatus(fallbackStatus)), derived: payloadError };
   const persistedStatus = toStoredStatus(fallbackStatus);
   const hadUnresolvedRows = rows.some((row) => row.pass == null);
-  // Once a result has completed, no configured KPI may remain pending. This
-  // must be applied per KPI (not only when the whole result is pending), since
-  // another failed KPI can already make the aggregate status "fail".
-  if (persistedStatus !== "pending") {
+  // Main-only (or reference-only) extracts have no opposite-side values yet.
+  // That is incomplete comparison → pending — not fail. History/Python used to
+  // call empty expected "pass" while Runs coerced missing expected to fail.
+  const expectedSideMissing =
+    !Object.keys(expectedMap).length || rows.every((row) => row.e == null);
+  const actualSideMissing =
+    !Object.keys(actualMap).length || rows.every((row) => row.a == null);
+  // Once a result has completed, no configured KPI may remain pending — except
+  // when an entire side was never extracted (awaiting reference / main script).
+  if (persistedStatus !== "pending" && !expectedSideMissing && !actualSideMissing) {
     rows = rows.map((row) => {
       if (row.pass != null) return row;
       return {

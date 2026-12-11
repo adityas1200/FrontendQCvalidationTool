@@ -1,6 +1,15 @@
-import { deriveStoredResultStatus } from "./kpi-values";
+import { deriveStoredResultStatus, unwrapStoredValues } from "./kpi-values";
 import { deriveExecutionOutcome, outcomeCounts } from "../../supabase/functions/_shared/execution-status";
 import { matchCombination } from "../../supabase/functions/_shared/combination-identity";
+
+/** Persist flat KPI leaves — never nested results_by_id / combo-label maps. */
+function syncValues(mapHint: Record<string, any> | null | undefined, side: any): Record<string, any> {
+  const fromHint = mapHint && typeof mapHint === "object" && !Array.isArray(mapHint)
+    ? unwrapStoredValues({ values: mapHint })
+    : {};
+  if (Object.keys(fromHint).length) return fromHint;
+  return unwrapStoredValues(side || {});
+}
 
 /** Replace only explicitly executed sides; tolerance-only Sync keeps same-run evidence. */
 export function buildSyncRows(runId: string, scenarioId: string, combos: any[], live: any[], snapshot: any, previousRows: any[] = []) {
@@ -11,12 +20,31 @@ export function buildSyncRows(runId: string, scenarioId: string, combos: any[], 
     const expectedUpdated = incoming?.expectedUpdated ?? !!(incoming?.expectedEvidence || Object.keys(incoming?.expectedMap || {}).length);
     if (!previous && !actualUpdated && !expectedUpdated) return [];
     const identity = { combo_id: combo.id, filter: combo.label || null, requested_filters: combo.filters || {} };
+    // Always rewrite `.values` as flat KPI leaves. Worker persist and older Sync
+    // rows often keep playwright `results_by_id` / "Area: …" nests; Latest flattens
+    // live, but Runs reads the stored blob — Sync must close that gap.
     const actual = actualUpdated
-      ? { ...(incoming?.actualEvidence || {}), ...identity, values: incoming?.actualMap || {}, tolerances_snapshot: snapshot }
-      : { ...(previous?.actual || {}), tolerances_snapshot: snapshot };
+      ? {
+          ...(incoming?.actualEvidence || {}),
+          ...identity,
+          values: syncValues(incoming?.actualMap, incoming?.actualEvidence || previous?.actual),
+          tolerances_snapshot: snapshot,
+        }
+      : {
+          ...(previous?.actual || {}),
+          values: syncValues(null, previous?.actual),
+          tolerances_snapshot: snapshot,
+        };
     const expected = expectedUpdated
-      ? { ...(incoming?.expectedEvidence || {}), ...identity, values: incoming?.expectedMap || {} }
-      : previous?.expected || {};
+      ? {
+          ...(incoming?.expectedEvidence || {}),
+          ...identity,
+          values: syncValues(incoming?.expectedMap, incoming?.expectedEvidence || previous?.expected),
+        }
+      : {
+          ...(previous?.expected || {}),
+          ...(previous?.expected ? { values: syncValues(null, previous.expected) } : {}),
+        };
     const diff = actualUpdated || expectedUpdated ? null : previous?.diff ?? null;
     // A fresh comparison must not inherit a pending aggregate from a one-sided
     // live preview or a stale pending DB row. Side-level execution states still

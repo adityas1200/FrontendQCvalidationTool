@@ -75,18 +75,54 @@ def create_app() -> FastAPI:
     async def validation_as_invalid_input(
         request: Request, exc: RequestValidationError
     ) -> JSONResponse:
+        # Settings: never echo input values (secrets may be in the body).
+        if request.url.path.startswith("/api/v1/settings"):
+            fields: list[str] = []
+            for err in exc.errors():
+                loc = err.get("loc") or ()
+                # Skip "body" prefix; keep field names only.
+                parts = [str(x) for x in loc if x != "body"]
+                if parts:
+                    fields.append(".".join(parts))
+            # Deduplicate while preserving order
+            seen: set[str] = set()
+            uniq = []
+            for f in fields:
+                if f not in seen:
+                    seen.add(f)
+                    uniq.append(f)
+            return JSONResponse(
+                status_code=400,
+                content={"error": "validation_failed", "fields": uniq},
+            )
         return JSONResponse(status_code=400, content={"error": "invalid_input"})
 
     from rtb_backend.runs.routes import router as runs_router
     from rtb_backend.tests_status.routes import router as tests_status_router
+    from rtb_backend.settings.routes import router as settings_router
+    from rtb_backend.scenarios.routes import router as scenarios_router
+    from rtb_backend.jobs.routes import router as jobs_router
+    from rtb_backend.health.routes import router as health_router
+    from rtb_backend.admin.routes import router as admin_router
+    from rtb_backend.test_results.routes import router as test_results_router
+    from rtb_backend.script_chat.routes import router as script_chat_router
+    from rtb_backend.orchestrate.routes import router as orchestrate_router
 
     app.include_router(auth_router)
     app.include_router(users_router)
     app.include_router(sql_templates_router)
     app.include_router(dashboard_router)
     app.include_router(screens_router)
+    app.include_router(scenarios_router)
     app.include_router(runs_router)
     app.include_router(tests_status_router)
+    app.include_router(settings_router)
+    app.include_router(jobs_router)
+    app.include_router(health_router)
+    app.include_router(admin_router)
+    app.include_router(test_results_router)
+    app.include_router(script_chat_router)
+    app.include_router(orchestrate_router)
 
     @app.get("/healthz")
     def healthz() -> dict[str, bool]:

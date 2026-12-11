@@ -23,9 +23,12 @@ import {
   createScheduleApi,
   patchScheduleApi,
   deleteScheduleApi,
+  enqueueGenerateScenarios,
   formatDeleteCounts,
   fetchScreensTree,
 } from "@/api/screens";
+import { pollJobUntilDone } from "@/api/jobs";
+import { enqueueOrchestrate, orchestrateStartErrorMessage } from "@/api/orchestrate";
 import { ApiError } from "@/api/client";
 import { useParams, Link } from "react-router-dom";
 import { AppLayout } from "@/components/AppLayout";
@@ -118,7 +121,19 @@ export default function ReportDetail() {
   const { concurrency, setConcurrency } = useOrchestrateConcurrency();
   const genScenarios = useMutation({
     mutationFn: async () => {
-      if (rtb) throw new Error("Not migrated yet");
+      if (rtb) {
+        const { job_id } = await enqueueGenerateScenarios(id!, genContext);
+        const st = await pollJobUntilDone(job_id);
+        if (st.status !== "succeeded") {
+          throw new ApiError(400, st.error_code || "scenario_generation_failed");
+        }
+        if (!st.result_ref) return { inserted: 0, generated: 0, skipped: [], generated_titles: [] };
+        try {
+          return JSON.parse(st.result_ref) as any;
+        } catch {
+          throw new ApiError(400, "llm_bad_output");
+        }
+      }
       const { data, error } = await invokeFunction("agent-scenarios", { report_id: id, context: genContext });
       if (error) throw error;
       return data as any;
@@ -136,11 +151,17 @@ export default function ReportDetail() {
       }
       qc.invalidateQueries({ queryKey: ["scenarios", id] });
     },
-    onError: (e: any) => toast.error(e?.message || "Scenario generation failed"),
+    onError: (e: any) => toast.error(e instanceof ApiError ? e.message : (e?.message || "Scenario generation failed")),
   });
   const runSuite = useMutation({
     mutationFn: async () => {
-      if (rtb) throw new Error("Not migrated yet");
+      if (rtb) {
+        return enqueueOrchestrate({
+          scope_type: "report",
+          scope_id: id!,
+          concurrency,
+        });
+      }
       const { data, error } = await invokeFunction("agent-orchestrate", {
         scope_type: "report",
         scope_id: id,
@@ -158,7 +179,7 @@ export default function ReportDetail() {
       qc.invalidateQueries({ queryKey: ["tests-overview"] });
       setTab("runs");
     },
-    onError: (e: any) => toast.error(e?.message || "Could not start the run"),
+    onError: (e: any) => toast.error(orchestrateStartErrorMessage(e)),
   });
 
   if (!report) return <AppLayout><div className="p-8">Loading…</div></AppLayout>;
@@ -173,7 +194,6 @@ export default function ReportDetail() {
             onChange={(e) => setGenContext(e.target.value)}
             placeholder="Optional context for scenario generation (e.g. focus areas, business rules, known edge cases)…"
             className="min-h-[80px] text-sm"
-            disabled={rtb}
           />
           <div className="flex gap-2">
             <TooltipProvider>
@@ -183,15 +203,14 @@ export default function ReportDetail() {
                     <Button
                       variant="outline"
                       onClick={() => genScenarios.mutate()}
-                      disabled={rtb || genScenarios.isPending || !genContext.trim()}
-                      title={rtb ? "Not migrated yet" : undefined}
+                      disabled={genScenarios.isPending || !genContext.trim()}
                     >
                       <Sparkles className="h-4 w-4 mr-1" /> {genScenarios.isPending ? "Generating…" : "Generate scenarios"}
                     </Button>
                   </span>
                 </TooltipTrigger>
-                {(rtb || !genContext.trim()) && (
-                  <TooltipContent>{rtb ? "Not migrated yet" : "Add context above to generate scenarios"}</TooltipContent>
+                {!genContext.trim() && (
+                  <TooltipContent>Add context above to generate scenarios</TooltipContent>
                 )}
               </Tooltip>
             </TooltipProvider>
@@ -199,12 +218,11 @@ export default function ReportDetail() {
               unit="scenarios"
               value={concurrency}
               onChange={setConcurrency}
-              disabled={rtb || runSuite.isPending || executionLocks.isReportRunning(id!, report.workstream_id)}
+              disabled={runSuite.isPending || executionLocks.isReportRunning(id!, report.workstream_id)}
             />
             <Button
               onClick={() => runSuite.mutate()}
-              disabled={rtb || runSuite.isPending || executionLocks.isReportRunning(id!, report.workstream_id)}
-              title={rtb ? "Not migrated yet" : undefined}
+              disabled={runSuite.isPending || executionLocks.isReportRunning(id!, report.workstream_id)}
             >
               {runSuite.isPending || executionLocks.isReportRunning(id!, report.workstream_id)
                 ? <><Loader2 className="h-4 w-4 mr-1 animate-spin" /> Running suite…</>
@@ -681,6 +699,22 @@ function ScheduleEditorRtb({ reportId }: { reportId: string }) {
       toastAdminOrError(e);
     }
   };
+  const runNow = async (s: any) => {
+    try {
+      await enqueueOrchestrate({
+        scope_type: "report",
+        scope_id: reportId,
+        trigger_source: "schedule_manual",
+        schedule_id: s.id,
+        concurrency: readOrchestrateConcurrency(),
+      });
+      toast.success("Run started with schedule's comparator");
+      qc.invalidateQueries({ queryKey: ["active-execution-locks"] });
+      qc.invalidateQueries({ queryKey: ["runs-report", reportId] });
+    } catch (e: any) {
+      toast.error(orchestrateStartErrorMessage(e));
+    }
+  };
 
   if (isError) {
     if (error instanceof ApiError && (error.status === 403 || error.code === "admin_required" || error.code === "admin_only")) {
@@ -803,7 +837,9 @@ function ScheduleEditorRtb({ reportId }: { reportId: string }) {
                 </SelectContent>
               </Select>
               <div className="flex gap-1">
-                <Button size="sm" variant="ghost" disabled title="Not migrated yet"><Play className="h-3 w-3" /></Button>
+                <Button size="sm" variant="ghost" onClick={() => void runNow(s)} title="Run now with this schedule's comparator">
+                  <Play className="h-3 w-3" />
+                </Button>
                 <Button size="sm" variant="ghost" onClick={() => toggle(s)}>{s.enabled ? "Pause" : "Resume"}</Button>
                 <Button size="sm" variant="ghost" onClick={() => del(s)}><Trash2 className="h-3 w-3" /></Button>
               </div>

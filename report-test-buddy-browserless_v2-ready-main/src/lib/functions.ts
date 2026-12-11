@@ -1,4 +1,5 @@
 import { supabase } from "@/integrations/supabase/client";
+import { isRtbAuth } from "@/lib/authMode";
 import { parse } from "acorn";
 import { prepareReportExecution } from "../../supabase/functions/_shared/report-login-safety";
 
@@ -32,6 +33,7 @@ export function usesSelfHostedFunctions() {
 
 /** Streaming chat uses the same Cloud/local/AWS routing as ordinary functions. */
 export function functionEndpoint(name: string) {
+  if (isRtbAuth()) throw new Error("functionEndpoint is not available in rtb");
   const base = shouldUseLocalBackend(name)
     ? functionsBaseUrl()
     : import.meta.env.VITE_SUPABASE_URL;
@@ -39,6 +41,7 @@ export function functionEndpoint(name: string) {
 }
 
 export async function functionAuthHeaders() {
+  if (isRtbAuth()) throw new Error("functionAuthHeaders is not available in rtb");
   return authHeaders();
 }
 
@@ -95,6 +98,7 @@ async function authHeaders(forLongRun = false) {
 
 export async function invokeFunction<T = any>(name: string, body: any): Promise<InvokeResult<T>> {
   try {
+    if (isRtbAuth()) throw new Error("invokeFunction is not available in rtb");
     if (name === "playwright-runtime" && typeof body?.code === "string") {
       body = { ...body, code: prepareReportExecution(body.code, parse) };
     }

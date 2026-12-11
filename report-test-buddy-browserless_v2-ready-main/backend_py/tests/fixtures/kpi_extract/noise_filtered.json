@@ -1,0 +1,18 @@
+{
+  "input": {
+    "extracted": {
+      "result": {
+        "ok": true,
+        "error": null,
+        "filters_applied": {
+          "Team": "A"
+        },
+        "NRx": 99,
+        "screenshot_b64": "AAAA"
+      }
+    }
+  },
+  "expected": {
+    "NRx": 99
+  }
+}

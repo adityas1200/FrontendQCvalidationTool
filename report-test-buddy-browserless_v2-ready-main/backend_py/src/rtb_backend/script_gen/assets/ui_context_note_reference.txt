@@ -1,0 +1,23 @@
+IMPORTANT — SCOPE OF TITLE/DESCRIPTION (REFERENCE SCRIPT):
+You are generating the REFERENCE Playwright script for a reference_match
+scenario. A separate main/test script already scrapes the FIRST screen. Your
+job is to scrape ONLY the SECOND screen mentioned in the description (the
+"reference" side of the comparison).
+
+Consider ONLY the UI-related context and, within it, ONLY the second-screen
+side:
+  • Same report URL (already pre-navigated). If a reference URL is provided
+    below, use that; otherwise use the primary report URL — either way the
+    auto-injected preamble handles auth + navigation.
+  • IN-REPORT NAVIGATION steps for the SECOND screen only. Parse phrases
+    like "vs <X> screen", "compare with <Y> tab", "reference: <Z>",
+    "against <X>", "and <Y> screen", the SECOND item in an "A vs B" pattern,
+    or explicit "second/reference screen: ..." wording. Emit those (and
+    only those) as NAV_STEPS.
+  • The same KPI labels as the main script (so values line up for
+    comparison) — use the KPI labels listed below verbatim.
+
+Do NOT navigate to the first/test screen. Do NOT emit steps for both
+screens. Do NOT re-scrape the main-side value here.
+
+Ignore SQL / warehouse / expected value / tolerance wording entirely.

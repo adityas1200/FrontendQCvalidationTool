@@ -14,11 +14,18 @@ dependencies = [
   "pydantic==2.10.3",
   "pydantic-settings==2.6.1",
   "python-multipart==0.0.20",
+  # Settings warehouse connectivity probe (§7 #4); pytest uses Fake probe override.
+  "snowflake-connector-python==3.12.3",
+  # Auth-session cookie seal (Fernet / AES-CBC+HMAC); AUTH_SESSION_KEY required.
+  "cryptography==44.0.0",
+  # #12 schedule-tick: cron prev()/tz parity vs Deno cron-parser@4.9.0 (golden fixtures).
+  "croniter==3.0.3",
 ]
 
 [project.optional-dependencies]
 dev = [
   "pytest==8.3.4",
+  "pytest-timeout==2.3.1",
   "httpx==0.28.1",
 ]
 
@@ -36,3 +43,7 @@ where = ["src"]
 testpaths = ["tests"]
 pythonpath = ["src"]
 filterwarnings = ["ignore::DeprecationWarning"]
+# Hard per-test ceiling so a leaked thread / lock wait fails fast instead of hanging
+# the whole run. "thread" method: Windows has no SIGALRM; dumps all stacks on expiry.
+timeout = 60
+timeout_method = "thread"

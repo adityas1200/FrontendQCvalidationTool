@@ -31,7 +31,7 @@ import { attachTrendFields, trendStatusFromValues } from "@/lib/trend-payload";
 import { fetchCanonicalScript, persistCanonicalScript } from "@/lib/canonicalScript";
 import { matchCombination } from "../../supabase/functions/_shared/combination-identity";
 import { deriveExecutionOutcome, executionErrors, outcomeStatus } from "../../supabase/functions/_shared/execution-status";
-import { syncScenarioResults, summarizeResultRows } from "@/lib/resultSync";
+import { buildSyncRows, syncScenarioResults, summarizeResultRows } from "@/lib/resultSync";
 import { collectPages } from "@/lib/paginatedQuery";
 import { createManualExecutionTarget, requireSavedRun } from "@/lib/manualExecutionTarget";
 import { fetchAllResultsNewestFirst, fetchFilterMatrixByScenarioIds, pairCombosWithResults } from "@/lib/latestTestResults";
@@ -40,7 +40,79 @@ import { MessageSquare } from "lucide-react";
 import { runTracedHeadless } from "@/lib/headlessTraceRun";
 import type { HeadlessStep } from "@/lib/headlessTrace";
 import { HeadlessStepLog } from "@/components/HeadlessStepLog";
+import {
+  extractKpisFromBlock,
+  extractKpisFromRun,
+  isKpiNoiseKey,
+  looksLikeComboLabel,
+  looksLikeLocatorJunk,
+  unwrapKpiLeaf,
+} from "@/lib/extractKpisFromRun";
 import { reportLoginFailure, reportExecutionRetryStop } from "../../supabase/functions/_shared/extraction-outcome";
+import { isRtbAuth } from "@/lib/authMode";
+import { ApiError } from "@/api/client";
+import {
+  applyAllFilterCombosApi,
+  applyCredentialsToReport,
+  applyFilterComboApi,
+  createFilterCombo,
+  createFilterKeyMap,
+  deleteFilterCombo,
+  deleteFilterKeyMap,
+  deleteScenarioResult,
+  updateFilterKeyMap,
+  duplicateScenarioById,
+  fetchCanonicalScriptApi,
+  fetchLatestResults,
+  fetchLatestState,
+  fetchResultDeletePreview,
+  fetchScenario,
+  fetchScenarioResult,
+  fetchScriptVersion,
+  listFilterKeyMap,
+  listFilterMatrix,
+  listScenarioVersions,
+  listScriptVersions,
+  patchReportBinds,
+  patchScenarioMeta,
+  patchScriptCredentials,
+  pushFilterKeyMapToWorkstream,
+  putCanonicalScriptApi,
+  syncScenarioResultsApi,
+  enqueueRunSql,
+  fetchRunResults,
+  updateFilterCombo,
+} from "@/api/scenarios";
+import { pollJobUntilDone } from "@/api/jobs";
+import {
+  fetchLatestPlaywrightJob,
+  jobErrorDetailFromProgress,
+  mapPlaywrightJobError,
+  progressToHeadlessSteps,
+} from "@/api/playwrightJobs";
+import { fetchRun } from "@/api/runs";
+import { fetchScreenOptions } from "@/api/screens";
+import { createSqlTemplate, getSqlTemplateUsage, listSqlTemplates, updateSqlTemplate } from "@/api/sqlTemplates";
+import { ResultScreenshotLink } from "@/lib/resultScreenshot";
+import {
+  rtbExecuteMainRun,
+  rtbExecuteReferenceRun,
+} from "@/lib/rtbPlaywrightRunFlow";
+import { isGenerateAborted, rtbGenerateScript } from "@/lib/rtbGenerateScriptFlow";
+
+const NOT_MIGRATED = "Not migrated yet";
+
+function NotMigratedPanel({ label }: { label: string }) {
+  return (
+    <div
+      data-testid="rtb-not-migrated"
+      data-panel={label}
+      className="rounded border border-dashed border-border bg-secondary/20 p-6 text-center text-sm text-muted-foreground"
+    >
+      {NOT_MIGRATED}
+    </div>
+  );
+}
 
 const canonFilters = (f: Record<string, string>) => {
   const keys = Object.keys(f || {}).map((k) => k.trim()).filter(Boolean).sort();
@@ -64,26 +136,52 @@ async function invalidateLatestStatusViews(qc: QueryClient, scenarioId: string, 
 export default function ScenarioDetail() {
   const { id } = useParams();
   const qc = useQueryClient();
+  const rtb = isRtbAuth();
   const { data: scenario } = useQuery({
-    queryKey: ["scenario", id],
-    queryFn: async () => (await supabase.from("scenarios").select("*, reports(id,name,url,reference_url,warehouse_connector_id,credential_profile_id,reference_credential_profile_id,default_sql_template_id)").eq("id", id!).maybeSingle()).data,
+    queryKey: ["scenario", id, rtb],
+    queryFn: async () => {
+      if (rtb) return fetchScenario(id!);
+      return (await supabase.from("scenarios").select("*, reports(id,name,url,reference_url,warehouse_connector_id,credential_profile_id,reference_credential_profile_id,default_sql_template_id)").eq("id", id!).maybeSingle()).data;
+    },
   });
-  const { data: connectors } = useQuery({
+  const { data: screenOptions } = useQuery({
+    queryKey: ["screen-options", rtb],
+    enabled: rtb,
+    queryFn: () => fetchScreenOptions(),
+  });
+  const { data: connectorsSb } = useQuery({
     queryKey: ["wh-connectors"],
+    enabled: !rtb,
     queryFn: async () => (await supabase.from("warehouse_connectors").select("id,name,kind").order("created_at", { ascending: false })).data ?? [],
   });
+  const connectors = rtb ? (screenOptions?.warehouses ?? []) : (connectorsSb ?? []);
   const bindConnector = async (value: string) => {
     const reportId = (scenario as any)?.reports?.id;
-    if (!reportId) return;
+    if (!reportId || !id) return;
     const v = value === "__none__" ? null : value;
-    const { error } = await supabase.from("reports").update({ warehouse_connector_id: v }).eq("id", reportId);
-    if (error) { toast.error(error.message); return; }
-    toast.success("Warehouse bound");
-    qc.invalidateQueries({ queryKey: ["scenario", id] });
+    try {
+      if (rtb) {
+        await patchReportBinds(id, v
+          ? { warehouse_connector_id: v }
+          : { clear_warehouse_connector: true });
+      } else {
+        const { error } = await supabase.from("reports").update({ warehouse_connector_id: v }).eq("id", reportId);
+        if (error) { toast.error(error.message); return; }
+      }
+      toast.success("Warehouse bound");
+      qc.invalidateQueries({ queryKey: ["scenario", id] });
+    } catch (e: any) {
+      toast.error(e instanceof ApiError ? e.code : (e?.message || "Bind failed"));
+    }
   };
   const { data: script } = useQuery({
-    queryKey: ["script", id],
+    queryKey: ["script", id, rtb],
+    enabled: !!id,
     queryFn: async () => {
+      if (rtb) {
+        const res = await fetchCanonicalScriptApi(id!);
+        return res.script;
+      }
       const q = await fetchCanonicalScript(id!);
       if (q.error) throw q.error;
       return q.data;
@@ -94,8 +192,14 @@ export default function ScenarioDetail() {
     gcTime: 0,
   });
   const { data: templates, isFetching: templatesFetching } = useQuery({
-    queryKey: ["sql-templates-bind"],
-    queryFn: async () => (await supabase.from("sql_templates").select("id,name,scope,report_id,sql_text")).data ?? [],
+    queryKey: ["sql-templates-bind", rtb],
+    queryFn: async () => {
+      if (rtb) {
+        const res = await listSqlTemplates(500, 0);
+        return res.items;
+      }
+      return (await supabase.from("sql_templates").select("id,name,scope,report_id,sql_text")).data ?? [];
+    },
     staleTime: 0,
     refetchOnMount: "always",
     refetchOnWindowFocus: true,
@@ -129,9 +233,22 @@ export default function ScenarioDetail() {
   const [refRunResult, setRefRunResultState] = useState<any>(null);
   // Latest Expected payload for saves started before it finished (state would be stale in that closure).
   const actualSaveTarget = useRef<ReturnType<typeof createManualExecutionTarget> | null>(null);
+  const runPollAbort = useRef<AbortController | null>(null);
+  // #9d: Generate polls (main / reference) stop when leaving the page.
+  const genPollAbort = useRef<{ main?: AbortController; reference?: AbortController }>({});
+  useEffect(() => {
+    return () => {
+      runPollAbort.current?.abort();
+      genPollAbort.current.main?.abort();
+      genPollAbort.current.reference?.abort();
+    };
+  }, []);
   const captureActualRun = () => {
     const active = actualSaveTarget.current;
     if (active?.scenarioId === id) return active.savedRun;
+    if (rtb) {
+      return fetchLatestState(id || "", 1).then((res) => res.items?.[0]?.run_id || null);
+    }
     return supabase.from("test_results").select("run_id").eq("scenario_id", id || "")
       .order("created_at", { ascending: false }).limit(1).then(({ data, error }) => {
         if (error) throw error;
@@ -220,15 +337,23 @@ export default function ScenarioDetail() {
   const saveReferenceUrl = async () => {
     const url = refUrlDraft.trim();
     if (!url) { toast.error("Enter a reference URL"); return; }
-    if (!reportId) { toast.error("No report bound"); return; }
-    const { error } = await supabase.from("reports").update({ reference_url: url }).eq("id", reportId);
-    if (error) { toast.error(error.message); return; }
-    toast.success("Reference URL saved");
-    qc.invalidateQueries({ queryKey: ["scenario", id] });
-    const src = pendingSyncCode ?? code;
-    if (src) setRefCode(swapGotoUrl(src, url));
-    setPendingSyncCode(null);
-    setRefUrlDialogOpen(false);
+    if (!reportId || !id) { toast.error("No report bound"); return; }
+    try {
+      if (rtb) {
+        await patchReportBinds(id, { reference_url: url });
+      } else {
+        const { error } = await supabase.from("reports").update({ reference_url: url }).eq("id", reportId);
+        if (error) { toast.error(error.message); return; }
+      }
+      toast.success("Reference URL saved");
+      qc.invalidateQueries({ queryKey: ["scenario", id] });
+      const src = pendingSyncCode ?? code;
+      if (src) setRefCode(swapGotoUrl(src, url));
+      setPendingSyncCode(null);
+      setRefUrlDialogOpen(false);
+    } catch (e: any) {
+      toast.error(e instanceof ApiError ? e.code : (e?.message || "Save failed"));
+    }
   };
 
 
@@ -270,10 +395,19 @@ export default function ScenarioDetail() {
       // Keep assertion_spec.kpis in sync so Add/Remove is the source of truth
       // (otherwise old kpis / last-run keys reappear in the tolerances list).
       const updated = { ...as, kpi_tolerances: next, kpis: Object.keys(next) };
-      const { data, error } = await supabase.from("scripts").update({ assertion_spec: updated }).eq("id", script.id).select().single();
-      if (error) {
-        toast.error(error.message);
-        return false;
+      let data: any;
+      if (rtb) {
+        data = await putCanonicalScriptApi(id!, {
+          assertion_spec: updated,
+          preferred_id: script.id,
+        });
+      } else {
+        const res = await supabase.from("scripts").update({ assertion_spec: updated }).eq("id", script.id).select().single();
+        if (res.error) {
+          toast.error(res.error.message);
+          return false;
+        }
+        data = res.data;
       }
       qc.setQueryData(["script", id], data);
       qc.invalidateQueries({ queryKey: ["scenario-tolerances", id] });
@@ -285,10 +419,12 @@ export default function ScenarioDetail() {
     }
   };
 
-  const { data: credProfiles } = useQuery({
+  const { data: credProfilesSb } = useQuery({
     queryKey: ["cred-profiles"],
+    enabled: !rtb,
     queryFn: async () => (await supabase.from("credential_profiles").select("id,name,login_url,username").order("name")).data ?? [],
   });
+  const credProfiles = rtb ? (screenOptions?.credentials ?? []) : (credProfilesSb ?? []);
 
   // Persist a credential field to the script row immediately on selection.
   // If no script exists yet, keep it in local state only (it will be saved when
@@ -297,11 +433,21 @@ export default function ScenarioDetail() {
     field: "credential_profile_id" | "reference_credential_profile_id",
     value: string | null,
   ) => {
-    if (!script?.id) return;
-    const { error } = await supabase.from("scripts").update({ [field]: value } as any).eq("id", script.id);
-    if (error) { toast.error(error.message); return; }
-    qc.invalidateQueries({ queryKey: ["script", id] });
-    toast.success("Credentials updated");
+    if (!script?.id && !rtb) return;
+    try {
+      if (rtb) {
+        if (!id) return;
+        await patchScriptCredentials(id, { field, value });
+      } else {
+        if (!script?.id) return;
+        const { error } = await supabase.from("scripts").update({ [field]: value } as any).eq("id", script.id);
+        if (error) { toast.error(error.message); return; }
+      }
+      qc.invalidateQueries({ queryKey: ["script", id] });
+      toast.success("Credentials updated");
+    } catch (e: any) {
+      toast.error(e instanceof ApiError ? e.code : (e?.message || "Update failed"));
+    }
   };
 
   const credProfileLabel = (value: string | null, field: string) => {
@@ -315,56 +461,69 @@ export default function ScenarioDetail() {
     setApplyCredBusy(true);
     try {
       const { field, value } = applyCredDialog;
-      const { error: reportErr } = await supabase.from("reports").update({ [field]: value } as any).eq("id", reportId);
-      if (reportErr) throw reportErr;
-      const { data: scenarios, error: scenErr } = await supabase.from("scenarios").select("id").eq("report_id", reportId);
-      if (scenErr) throw scenErr;
-      const scenarioIds = (scenarios || []).map((s) => s.id);
-      if (scenarioIds.length) {
-        const { error: scriptErr } = await supabase.from("scripts").update({ [field]: value } as any).in("scenario_id", scenarioIds);
-        if (scriptErr) throw scriptErr;
+      if (rtb) {
+        await applyCredentialsToReport(id!, { field, value });
+        toast.success("Applied to report and all scripts");
+        qc.invalidateQueries({ queryKey: ["scenario", id] });
+        qc.invalidateQueries({ queryKey: ["script", id] });
+        setApplyCredDialog(null);
+      } else {
+        const { error: reportErr } = await supabase.from("reports").update({ [field]: value } as any).eq("id", reportId);
+        if (reportErr) throw reportErr;
+        const { data: scenarios, error: scenErr } = await supabase.from("scenarios").select("id").eq("report_id", reportId);
+        if (scenErr) throw scenErr;
+        const scenarioIds = (scenarios || []).map((s) => s.id);
+        if (scenarioIds.length) {
+          const { error: scriptErr } = await supabase.from("scripts").update({ [field]: value } as any).in("scenario_id", scenarioIds);
+          if (scriptErr) throw scriptErr;
+        }
+        qc.invalidateQueries({ queryKey: ["scenario", id] });
+        qc.invalidateQueries({ queryKey: ["script", id] });
+        toast.success(
+          value
+            ? `Applied "${credProfileLabel(value, field)}" to this report and ${scenarioIds.length} scenario(s)`
+            : `Cleared credentials on this report and ${scenarioIds.length} scenario(s)`,
+        );
+        setApplyCredDialog(null);
       }
-      qc.invalidateQueries({ queryKey: ["scenario", id] });
-      qc.invalidateQueries({ queryKey: ["script", id] });
-      toast.success(
-        value
-          ? `Applied "${credProfileLabel(value, field)}" to this report and ${scenarioIds.length} scenario(s)`
-          : `Cleared credentials on this report and ${scenarioIds.length} scenario(s)`,
-      );
-      setApplyCredDialog(null);
     } catch (e: any) {
-      toast.error(e?.message || "Failed to apply credentials");
+      toast.error(e instanceof ApiError ? e.code : (e?.message || "Failed to apply credentials"));
     } finally {
       setApplyCredBusy(false);
     }
   };
 
   const deleteHistoryRow = async (row: any) => {
-    if (!row?.id) return;
+    if (!row?.id || !id) return;
     if (!confirm("Delete this execution log? This cannot be undone.")) return;
     setDeletingHistoryId(row.id);
     try {
-      const { error } = await supabase.from("test_results").delete().eq("id", row.id);
-      if (error) throw error;
-      if (row.run_id) {
-        const { count } = await supabase
-          .from("test_results")
-          .select("id", { count: "exact", head: true })
-          .eq("run_id", row.run_id);
-        if ((count ?? 0) === 0) {
-          await supabase.from("runs").delete().eq("id", row.run_id);
-        } else {
-          const { data: remaining } = await supabase
+      if (rtb) {
+        await fetchResultDeletePreview(id, row.id);
+        await deleteScenarioResult(id, row.id);
+      } else {
+        const { error } = await supabase.from("test_results").delete().eq("id", row.id);
+        if (error) throw error;
+        if (row.run_id) {
+          const { count } = await supabase
             .from("test_results")
-            .select("status")
+            .select("id", { count: "exact", head: true })
             .eq("run_id", row.run_id);
-          const pass = (remaining || []).filter((r: any) => r.status === "pass").length;
-          const fail = (remaining || []).filter((r: any) => r.status === "fail").length;
-          const pending = (remaining || []).filter((r: any) => r.status === "pending").length;
-          await supabase.from("runs").update({
-            status: fail > 0 ? "failed" : (pending > 0 ? "running" : "completed"),
-            summary: { pass, fail, pending, total: (remaining || []).length },
-          }).eq("id", row.run_id);
+          if ((count ?? 0) === 0) {
+            await supabase.from("runs").delete().eq("id", row.run_id);
+          } else {
+            const { data: remaining } = await supabase
+              .from("test_results")
+              .select("status")
+              .eq("run_id", row.run_id);
+            const pass = (remaining || []).filter((r: any) => r.status === "pass").length;
+            const fail = (remaining || []).filter((r: any) => r.status === "fail").length;
+            const pending = (remaining || []).filter((r: any) => r.status === "pending").length;
+            await supabase.from("runs").update({
+              status: fail > 0 ? "failed" : (pending > 0 ? "running" : "completed"),
+              summary: { pass, fail, pending, total: (remaining || []).length },
+            }).eq("id", row.run_id);
+          }
         }
       }
       toast.success("Execution log deleted");
@@ -372,7 +531,7 @@ export default function ScenarioDetail() {
       qc.invalidateQueries({ queryKey: ["runs"] });
       qc.invalidateQueries({ queryKey: ["all-runs"] });
     } catch (e: any) {
-      toast.error(e?.message || "Failed to delete log");
+      toast.error(e instanceof ApiError ? e.code : (e?.message || "Failed to delete log"));
     } finally {
       setDeletingHistoryId(null);
     }
@@ -389,6 +548,18 @@ export default function ScenarioDetail() {
 
   const genScript = useMutation({
     mutationFn: async () => {
+      if (rtb) {
+        // #9d: Python generate-script job; result mirrors Deno agent-scripts shape.
+        toast.info(
+          isTrendCheck
+            ? "Generating trend script (Weekly / Monthly / Quarterly)…"
+            : "Generating script… validation will run after generate (up to 5 attempts)",
+        );
+        genPollAbort.current.main?.abort();
+        const ac = new AbortController();
+        genPollAbort.current.main = ac;
+        return await rtbGenerateScript({ scenarioId: id!, target: "main", signal: ac.signal });
+      }
       toast.info(
         isTrendCheck
           ? "Generating trend script (Weekly / Monthly / Quarterly)…"
@@ -427,11 +598,22 @@ export default function ScenarioDetail() {
       if (data?.script) qc.setQueryData(["script", id], data.script);
       qc.invalidateQueries({ queryKey: ["script", id] });
     },
-    onError: (e: any) => toast.error(e?.message || "Generation failed"),
+    onError: (e: any) => {
+      if (isGenerateAborted(e)) return; // #9d: left the page — polling stopped, no toast
+      toast.error(e?.message || "Generation failed");
+    },
   });
 
   const genReferenceScript = useMutation({
     mutationFn: async () => {
+      if (rtb) {
+        // #9d: Python generate-script job (target=reference); Deno-shaped result.
+        toast.info("Generating reference script… validation will run after generate (up to 5 attempts)");
+        genPollAbort.current.reference?.abort();
+        const ac = new AbortController();
+        genPollAbort.current.reference = ac;
+        return await rtbGenerateScript({ scenarioId: id!, target: "reference", signal: ac.signal });
+      }
       toast.info("Generating reference script… validation will run after generate (up to 5 attempts)");
       const { data, error } = await invokeFunction("agent-scripts", { scenario_id: id, target: "reference" });
       if (error) throw error;
@@ -457,27 +639,128 @@ export default function ScenarioDetail() {
       if (data?.script) qc.setQueryData(["script", id], data.script);
       qc.invalidateQueries({ queryKey: ["script", id] });
     },
-    onError: (e: any) => toast.error(e?.message || "Reference script generation failed"),
+    onError: (e: any) => {
+      if (isGenerateAborted(e)) return; // #9d: left the page — polling stopped, no toast
+      toast.error(e?.message || "Reference script generation failed");
+    },
   });
 
 
-  const saveScript = async () => {
+  const saveScript = async (opts?: { updateReferenceCode?: boolean }) => {
+    const updateReferenceCode = !!opts?.updateReferenceCode;
     let parsedSpec: any = {};
     try { parsedSpec = JSON.parse(spec); } catch { return toast.error("Assertion spec is not valid JSON"); }
     if (!parsedSpec || typeof parsedSpec !== "object" || Array.isArray(parsedSpec)) return toast.error("Assertion spec must be a JSON object");
-    parsedSpec.__reference_playwright_code = refCode || undefined;
-    const payload: any = { playwright_code: code, assertion_spec: parsedSpec, sql_template_id: tplId || null, credential_profile_id: credId || null, reference_credential_profile_id: refCredId || null };
-    const { data, error } = await persistCanonicalScript(id!, payload, script?.id);
-    if (error) { toast.error(error.message || "Failed to save script"); return; }
-    if (data) qc.setQueryData(["script", id], data);
-    toast.success("Script saved");
-    await qc.invalidateQueries({ queryKey: ["script", id] });
-    qc.invalidateQueries({ queryKey: ["scenario-tolerances"] });
-    qc.invalidateQueries({ queryKey: ["scenario-script-tolerance"] });
+    if (updateReferenceCode) {
+      parsedSpec.__reference_playwright_code = refCode || undefined;
+    } else {
+      // G1: do not send reference body from main/SQL/tolerance-adjacent saves.
+      delete parsedSpec.__reference_playwright_code;
+    }
+    const payload: any = {
+      assertion_spec: parsedSpec,
+      preferred_id: script?.id || undefined,
+      ...(tplId ? { sql_template_id: tplId } : { clear_sql_template: true }),
+      ...(credId ? { credential_profile_id: credId } : { clear_credential_profile: true }),
+      ...(refCredId ? { reference_credential_profile_id: refCredId } : { clear_reference_credential_profile: true }),
+    };
+    if (updateReferenceCode) {
+      payload.update_reference_code = true;
+      // Omit playwright_code so server keeps main (G1c).
+    } else {
+      payload.playwright_code = code;
+    }
+    try {
+      if (rtb) {
+        const data = await putCanonicalScriptApi(id!, payload);
+        qc.setQueryData(["script", id], data);
+        if (updateReferenceCode) {
+          const as: any = (data as any)?.assertion_spec || {};
+          setRefCode(as.__reference_playwright_code || refCode || "");
+        }
+      } else {
+        parsedSpec.__reference_playwright_code = refCode || undefined;
+        const { data, error } = await persistCanonicalScript(id!, {
+          playwright_code: code,
+          assertion_spec: parsedSpec,
+          sql_template_id: tplId || null,
+          credential_profile_id: credId || null,
+          reference_credential_profile_id: refCredId || null,
+        }, script?.id);
+        if (error) { toast.error(error.message || "Failed to save script"); return; }
+        if (data) qc.setQueryData(["script", id], data);
+      }
+      toast.success("Script saved");
+      await qc.invalidateQueries({ queryKey: ["script", id] });
+      qc.invalidateQueries({ queryKey: ["scenario-tolerances"] });
+      qc.invalidateQueries({ queryKey: ["scenario-script-tolerance"] });
+    } catch (e: any) {
+      toast.error(e instanceof ApiError ? e.code : (e?.message || "Failed to save script"));
+    }
   };
 
   const runMode = async (mode: "headed" | "headless") => {
     if (!id) return;
+    if (rtb) {
+      runPollAbort.current?.abort();
+      const ac = new AbortController();
+      runPollAbort.current = ac;
+      const saveTarget = createManualExecutionTarget(id);
+      actualSaveTarget.current = saveTarget;
+      setHeadlessSteps([]);
+      setRunError(null); setRunResult(null); setLiveUrl(null); setRunning(mode);
+      const t0 = Date.now();
+      try {
+        const { status: st, script: fresh, runCode, payload, savedRunId } = await rtbExecuteMainRun({
+          scenarioId: id,
+          mode,
+          editorCode: code,
+          filterCombinations: combos,
+          signal: ac.signal,
+          onProgress: (s) => setHeadlessSteps(progressToHeadlessSteps(s.progress, t0)),
+        });
+        if (fresh) qc.setQueryData(["script", id], (prev: any) => ({ ...(prev || {}), ...fresh }));
+        const dbCode = String((fresh as any)?.playwright_code || "").trim();
+        if (dbCode && dbCode !== String(code || "").trim()) setCode(dbCode);
+        if (st.status !== "succeeded") {
+          const mapped = mapPlaywrightJobError(
+            st.error_code,
+            "main",
+            jobErrorDetailFromProgress(st.progress),
+          );
+          setRunError(mapped.runError);
+          toast.error(mapped.toast);
+          return;
+        }
+        const progress = (st.progress || {}) as any;
+        if (mode === "headed" && progress.requested_mode === "headed" && progress.mode === "headless") {
+          toast.warning(progress.fallback_reason || "Local Chrome did not open; ran headless instead. Restart scripts/dev-backend.ps1 (needs --allow-run).");
+        }
+        setRunResult(payload);
+        const kpis = extractKpisFromRun(payload);
+        if (mode === "headed") {
+          if (progress.provider === "local-chrome") toast.success("Headed run finished (local Chrome window)");
+          else if (!(progress.requested_mode === "headed" && progress.mode === "headless")) toast.success("Headed run finished");
+        } else if (kpis) toast.success(`Extracted ${Object.keys(kpis).length} KPIs`);
+        else toast.success("Headless run finished");
+        setDetailTab("result");
+        saveTarget.complete(savedRunId);
+        if (savedRunId) await invalidateLatestStatusViews(qc, id, (scenario as any)?.reports?.id);
+        void runCode;
+      } catch (e: any) {
+        if (e instanceof ApiError && e.code === "aborted") return;
+        const mapped =
+          e instanceof ApiError
+            ? mapPlaywrightJobError(e.code, "main", { message: e.message !== e.code ? e.message : null })
+            : mapPlaywrightJobError(null, "main", { message: String(e?.message || e) });
+        setRunError(mapped.runError);
+        toast.error(mapped.toast);
+      } finally {
+        saveTarget.complete(null);
+        setRunning(null);
+      }
+      return;
+    }
     const saveTarget = createManualExecutionTarget(id);
     actualSaveTarget.current = saveTarget;
     setHeadlessSteps([]);
@@ -563,6 +846,7 @@ export default function ScenarioDetail() {
   };
 
   const healScript = async () => {
+    if (rtb) { toast.error(NOT_MIGRATED); return; }
     setHealing(true); setHealProposal(null);
     try {
       const screenshot_b64 =
@@ -589,6 +873,7 @@ export default function ScenarioDetail() {
   };
 
   const approveHeal = async () => {
+    if (rtb) { toast.error(NOT_MIGRATED); return; }
     if (!healProposal?.patched_playwright_code) return;
     const newCode = healProposal.patched_playwright_code;
     setCode(newCode);
@@ -602,6 +887,7 @@ export default function ScenarioDetail() {
   };
 
   const autoHeal = async () => {
+    if (rtb) { toast.error(NOT_MIGRATED); return; }
     if (autoHealing || !id) return;
     const saveTarget = createManualExecutionTarget(id);
     actualSaveTarget.current = saveTarget;
@@ -715,6 +1001,11 @@ export default function ScenarioDetail() {
   };
 
   const runSingleCombo = async (combo: any, idx: number) => {
+    // Combo re-run card is out of 10d scope — never hit Supabase helpers in rtb.
+    if (rtb) {
+      toast.error(NOT_MIGRATED);
+      return;
+    }
     const label = combo.label || `Filter #${idx + 1}`;
     setComboScriptRunning(combo.id);
     toast.loading(`Running ${label}…`, { id: `combo-run-${combo.id}` });
@@ -755,6 +1046,60 @@ export default function ScenarioDetail() {
   const runRefMode = async (mode: "headed" | "headless") => {
     const targetRun = Promise.resolve(captureActualRun());
     void targetRun.catch(() => {});
+    if (rtb) {
+      runPollAbort.current?.abort();
+      const ac = new AbortController();
+      runPollAbort.current = ac;
+      setReferenceSteps([]);
+      setRefRunError(null); setRefRunResult(null); setRefLiveUrl(null); setRefRunning(mode);
+      const t0 = Date.now();
+      try {
+        const targetRunId = await requireSavedRun(targetRun);
+        const { status: st, script: freshRef, runRef, payload } = await rtbExecuteReferenceRun({
+          scenarioId: id!,
+          mode,
+          editorRefCode: refCode,
+          targetRunId,
+          filterCombinations: combos,
+          signal: ac.signal,
+          onProgress: (s) => setReferenceSteps(progressToHeadlessSteps(s.progress, t0)),
+        });
+        const dbRef = String((freshRef as any)?.assertion_spec?.__reference_playwright_code || "").trim();
+        if (dbRef && dbRef !== String(refCode || "").trim()) setRefCode(dbRef);
+        void runRef;
+        if (st.status !== "succeeded") {
+          const mapped = mapPlaywrightJobError(
+            st.error_code,
+            "reference",
+            jobErrorDetailFromProgress(st.progress),
+          );
+          setRefRunError(mapped.runError);
+          toast.error(mapped.toast);
+          return;
+        }
+        const progress = (st.progress || {}) as any;
+        if (mode === "headed" && progress.requested_mode === "headed" && progress.mode === "headless") {
+          toast.warning(progress.fallback_reason || "Local Chrome did not open; ran headless instead. Restart scripts/dev-backend.ps1 (needs --allow-run).");
+        }
+        setRefRunResult(payload);
+        const kpis = extractKpisFromRun(payload);
+        toast.success(kpis ? `Reference: extracted ${Object.keys(kpis).length} KPIs` : "Reference run finished");
+        setDetailTab("result");
+        // Worker updated expected — no FE persist (RD4)
+        await invalidateLatestStatusViews(qc, id || "", (scenario as any)?.reports?.id);
+      } catch (e: any) {
+        if (e instanceof ApiError && e.code === "aborted") return;
+        const mapped =
+          e instanceof ApiError
+            ? mapPlaywrightJobError(e.code, "reference", { message: e.message !== e.code ? e.message : null })
+            : mapPlaywrightJobError(null, "reference", { message: String(e?.message || e) });
+        setRefRunError(mapped.runError);
+        toast.error(mapped.toast);
+      } finally {
+        setRefRunning(null);
+      }
+      return;
+    }
     setReferenceSteps([]);
     setRefRunError(null); setRefRunResult(null); setRefLiveUrl(null); setRefRunning(mode);
     try {
@@ -804,8 +1149,19 @@ export default function ScenarioDetail() {
     void targetRun.catch(() => {});
     setSqlRunning(true); setSqlResult(null);
     try {
-      const { data, error } = await invokeFunction("run-warehouse-sql", { sql_template_id: tplId || null, scenario_id: id, limit: 5 });
-      if (error) throw error;
+      let data: any;
+      if (rtb) {
+        const { job_id } = await enqueueRunSql(id!, { sql_template_id: tplId || null, limit: 5 });
+        const st = await pollJobUntilDone(job_id);
+        if (st.status !== "succeeded") {
+          throw new ApiError(400, st.error_code || "sql_failed");
+        }
+        data = st.result_ref ? JSON.parse(st.result_ref) : { ok: false, error: "empty_result" };
+      } else {
+        const res = await invokeFunction("run-warehouse-sql", { sql_template_id: tplId || null, scenario_id: id, limit: 5 });
+        if (res.error) throw res.error;
+        data = res.data;
+      }
       setSqlResult(data);
       if (data?.ok) {
         toast.success(`${data.source === "snowflake" ? "Snowflake" : "Mock"}: ${data.row_count} row(s)`);
@@ -817,6 +1173,7 @@ export default function ScenarioDetail() {
           sqlByCombo: comboResults,
           sqlResult: data,
           tolerances: kpiTolerances,
+          rtb,
         });
         if (!persisted) throw new Error("Expected values could not be saved to the intended Actual result.");
         if (persisted) {
@@ -824,8 +1181,9 @@ export default function ScenarioDetail() {
         }
       } else toast.error(data?.error || "SQL failed");
     } catch (e: any) {
-      setSqlResult({ ok: false, error: e?.message || "SQL run failed" });
-      toast.error(e?.message || "SQL run failed");
+      const msg = e instanceof ApiError ? e.message : (e?.message || "SQL run failed");
+      setSqlResult({ ok: false, error: msg });
+      toast.error(msg);
     } finally {
       setSqlRunning(false);
     }
@@ -833,19 +1191,26 @@ export default function ScenarioDetail() {
 
   // Filter combinations + FE↔BE key map (cached; shared with FilterCombinations component)
   const { data: combos } = useQuery({
-    queryKey: ["scenario-filter-matrix", id],
-    queryFn: async () => id ? (await fetchFilterMatrixByScenarioIds([id])).get(id) || [] : [],
+    queryKey: ["scenario-filter-matrix", id, rtb],
+    enabled: !!id,
+    queryFn: async () => {
+      if (!id) return [];
+      if (rtb) return (await listFilterMatrix(id)).items;
+      return (await fetchFilterMatrixByScenarioIds([id])).get(id) || [];
+    },
   });
   const reportIdForMap = (scenario as any)?.reports?.id as string | undefined;
   const { data: keyMap } = useQuery({
-    queryKey: ["report-filter-key-map", reportIdForMap],
+    queryKey: ["report-filter-key-map", reportIdForMap, rtb],
     enabled: !!reportIdForMap,
-    queryFn: async () =>
-      ((await supabase
+    queryFn: async () => {
+      if (rtb) return (await listFilterKeyMap(reportIdForMap!)).items;
+      return ((await supabase
         .from("scenario_filter_key_map")
         .select("id,fe_label,be_column")
         .eq("report_id", reportIdForMap!)
-        .order("created_at", { ascending: true })).data ?? []) as any[],
+        .order("created_at", { ascending: true })).data ?? []) as any[];
+    },
   });
 
   const buildWhereForCombo = (combo: any): { where: string; pairs: { fe: string; be: string; value: string }[]; missing: string[] } => {
@@ -886,14 +1251,28 @@ export default function ScenarioDetail() {
     void targetRun.catch(() => {});
     setComboRunning(combo.id);
     try {
-      const { data, error } = await invokeFunction("run-warehouse-sql", {
+      let data: any;
+      const sqlBody = {
         sql_template_id: tplId,
-        scenario_id: id,
         where_clause: where,
         filter_pairs: pairs.map((p) => ({ be: p.be, value: p.value })),
         limit: 5,
-      });
-      if (error) throw error;
+      };
+      if (rtb) {
+        const { job_id } = await enqueueRunSql(id!, sqlBody);
+        const st = await pollJobUntilDone(job_id);
+        if (st.status !== "succeeded") {
+          throw new ApiError(400, st.error_code || "sql_failed");
+        }
+        data = st.result_ref ? JSON.parse(st.result_ref) : { ok: false, error: "empty_result" };
+      } else {
+        const res = await invokeFunction("run-warehouse-sql", {
+          ...sqlBody,
+          scenario_id: id,
+        });
+        if (res.error) throw res.error;
+        data = res.data;
+      }
       const entry = { ...data, where_clause: where, pairs, missing };
       // Functional update: runAllCombos awaits runComboSql in a loop that closes over a
       // stale comboResults snapshot, so `{ ...comboResults, [id]: entry }` wiped prior combos.
@@ -908,6 +1287,7 @@ export default function ScenarioDetail() {
           sqlByCombo: { [combo.id]: entry },
           sqlResult: data,
           tolerances: kpiTolerances,
+          rtb,
         });
         if (!persisted) throw new Error("Expected values could not be saved to the intended Actual result.");
         if (persisted) {
@@ -915,8 +1295,9 @@ export default function ScenarioDetail() {
         }
       } else toast.error(data?.error || "SQL failed");
     } catch (e: any) {
-      setComboResults((prev) => ({ ...prev, [combo.id]: { ok: false, error: e?.message || "SQL failed", where_clause: where } }));
-      toast.error(e?.message || "SQL failed");
+      const msg = e instanceof ApiError ? e.message : (e?.message || "SQL failed");
+      setComboResults((prev) => ({ ...prev, [combo.id]: { ok: false, error: msg, where_clause: where } }));
+      toast.error(msg);
     } finally {
       setComboRunning(null);
     }
@@ -937,8 +1318,13 @@ export default function ScenarioDetail() {
 
 
   const { data: latestResults } = useQuery({
-    queryKey: ["scenario-results", id, historyDays],
+    queryKey: ["scenario-results", id, historyDays, rtb],
+    enabled: !!id,
     queryFn: async () => {
+      if (rtb) {
+        const res = await fetchLatestResults(id!, { days: historyDays, limit: 80 });
+        return res.items;
+      }
       const cutoff = new Date(Date.now() - historyDays * 24 * 60 * 60 * 1000).toISOString();
       const { data, error } = await supabase
         .from("test_results")
@@ -958,8 +1344,27 @@ export default function ScenarioDetail() {
   // not merely every row from the newest run. A single-combination rerun must
   // update that combination without hiding the other combinations.
   const { data: latestStateResults } = useQuery({
-    queryKey: ["scenario-latest-state", id],
-    queryFn: async () => id ? fetchAllResultsNewestFirst([id], "id, run_id, scenario_id, status, expected, actual, diff, analysis, screenshot_url, created_at") : [],
+    queryKey: ["scenario-latest-state", id, rtb],
+    enabled: !!id,
+    queryFn: async () => {
+      if (!id) return [];
+      if (rtb) {
+        const meta = (await fetchLatestState(id, 200)).items;
+        // Hydrate large fields only for the bounded latest-state set (selected for VIEW).
+        const hydrated = await Promise.all(
+          meta.slice(0, Math.max(1, (combos?.length || 1) + 2)).map(async (m) => {
+            try {
+              return await fetchScenarioResult(id, m.id);
+            } catch {
+              return m;
+            }
+          }),
+        );
+        const byId = new Map(hydrated.map((h) => [h.id, h]));
+        return meta.map((m) => byId.get(m.id) || m);
+      }
+      return fetchAllResultsNewestFirst([id], "id, run_id, scenario_id, status, expected, actual, diff, analysis, screenshot_url, created_at");
+    },
     staleTime: 0,
     refetchOnMount: "always",
     refetchOnWindowFocus: true,
@@ -971,19 +1376,35 @@ export default function ScenarioDetail() {
       .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)) || String(a.id).localeCompare(String(b.id)));
   }, [latestStateResults, combos]);
   const historyRows = (latestResults || []).slice(0, 20);
+  // RD2: source switched; still unused in JSX (do not render — Proposed for Mayank).
   const { data: lastPwJob } = useQuery({
-    queryKey: ["playwright-job-latest", id],
-    queryFn: async () =>
-      (await supabase
-        .from("playwright_jobs")
-        .select("last_event, created_at, status")
-        .eq("scenario_id", id!)
-        .order("created_at", { ascending: false })
-        .limit(1)
-        .maybeSingle()).data,
+    queryKey: ["playwright-job-latest", id, rtb],
+    enabled: !!id,
+    queryFn: async () => {
+      if (rtb) {
+        const res = await fetchLatestPlaywrightJob(id!);
+        const j = res.job;
+        if (!j) return null;
+        return {
+          last_event: j.progress,
+          created_at: j.created_at,
+          status: j.status,
+        };
+      }
+      return (
+        await supabase
+          .from("playwright_jobs")
+          .select("last_event, created_at, status")
+          .eq("scenario_id", id!)
+          .order("created_at", { ascending: false })
+          .limit(1)
+          .maybeSingle()
+      ).data;
+    },
     staleTime: 0,
     refetchOnMount: "always",
   });
+  void lastPwJob;
   const latest = latestPerComboResults[0] || latestResults?.[0];
   const selectedTpl = (templates || []).find((t: any) => t.id === tplId);
   useEffect(() => {
@@ -994,13 +1415,31 @@ export default function ScenarioDetail() {
   const saveSqlText = async (): Promise<boolean> => {
     if (!selectedTpl) return false;
     setSavingSqlText(true);
-    const { error } = await supabase.from("sql_templates").update({ sql_text: editedSqlText }).eq("id", (selectedTpl as any).id);
-    setSavingSqlText(false);
-    if (error) { toast.error(`Save failed: ${error.message}`); return false; }
-    toast.success("SQL template updated");
-    qc.invalidateQueries({ queryKey: ["sql-templates-bind"] });
-    qc.invalidateQueries({ queryKey: ["sql-templates"] });
-    return true;
+    try {
+      if (rtb) {
+        // G3: confirm BEFORE any save request when shared.
+        const usage = await getSqlTemplateUsage((selectedTpl as any).id);
+        if (usage.used_by > 1) {
+          const ok = confirm(
+            `Used by ${usage.used_by} scenarios — save anyway?`,
+          );
+          if (!ok) return false;
+        }
+        await updateSqlTemplate((selectedTpl as any).id, { sql_text: editedSqlText });
+      } else {
+        const { error } = await supabase.from("sql_templates").update({ sql_text: editedSqlText }).eq("id", (selectedTpl as any).id);
+        if (error) { toast.error(`Save failed: ${error.message}`); return false; }
+      }
+      toast.success("SQL template updated");
+      qc.invalidateQueries({ queryKey: ["sql-templates-bind"] });
+      qc.invalidateQueries({ queryKey: ["sql-templates"] });
+      return true;
+    } catch (e: any) {
+      toast.error(e instanceof ApiError ? e.code : (e?.message || "Save failed"));
+      return false;
+    } finally {
+      setSavingSqlText(false);
+    }
   };
   const saveAndRunSql = async () => {
     if (sqlDirty) {
@@ -1273,15 +1712,46 @@ export default function ScenarioDetail() {
       for (const [k, v] of Object.entries(kpiTolerances || {})) {
         snapshot[k] = { value: Number(v?.value) || 0, unit: v?.unit === "abs" ? "abs" : "pct", op: isValidOp(v?.op) ? v.op : "eq" };
       }
-      const target = await supabase.from("runs").select("id,status,summary").eq("id", latest.run_id).single();
-      if (target.error || !target.data) throw target.error || new Error("Run not found");
       const live = manualPerCombo || [{ actualMap: manualActual || {}, expectedMap: manualExpected || {}, actualEvidence: runResult, expectedEvidence: refRunResult, actualUpdated: !!runResult, expectedUpdated: isReferenceMatch ? !!refRunResult : !!sqlResult, status: displayedStatus }];
-      await syncScenarioResults(supabase, target.data, id || "", combos || [], live, snapshot);
+      if (rtb) {
+        const run = await fetchRun(latest.run_id);
+        if (["running", "cancelled"].includes(String(run.status || ""))) {
+          throw new Error("Cannot Sync an active or cancelled run");
+        }
+        const previousRows = (latestStateResults || []).filter((r: any) => r.run_id === latest.run_id);
+        const next = buildSyncRows(latest.run_id, id || "", combos || [], live, snapshot, previousRows);
+        await syncScenarioResultsApi(id!, {
+          run_id: latest.run_id,
+          expected_status: run.status,
+          expected_summary: (run.summary as Record<string, unknown>) || {},
+          rows: next.map((row: any) => {
+            const combo = (combos || []).find((c: any) => c.id === row?.actual?.combo_id);
+            const matched = combos?.length && combo
+              ? matchCombination(combos, combo, previousRows)
+              : previousRows[0];
+            return {
+              id: matched?.id,
+              status: row.status,
+              actual: row.actual,
+              expected: row.expected,
+              diff: row.diff,
+              analysis: row.analysis,
+            };
+          }),
+        });
+      } else {
+        const target = await supabase.from("runs").select("id,status,summary").eq("id", latest.run_id).single();
+        if (target.error || !target.data) throw target.error || new Error("Run not found");
+        await syncScenarioResults(supabase, target.data, id || "", combos || [], live, snapshot);
+      }
       toast.success("Synced current execution evidence");
       invalidateLatestStatusViews(qc, id || "", (scenario as any)?.reports?.id);
       qc.invalidateQueries({ queryKey: ["run", latest.run_id] });
+      // Run detail KPI table is keyed separately from the run header.
+      qc.invalidateQueries({ queryKey: ["results", latest.run_id] });
+      qc.invalidateQueries({ queryKey: ["run-assertion-specs"] });
     } catch (e: any) {
-      toast.error(e?.message || "Failed to update");
+      toast.error(e instanceof ApiError ? e.code : (e?.message || "Failed to update"));
     } finally {
       setUpdatingRunResult(false);
     }
@@ -1296,7 +1766,7 @@ export default function ScenarioDetail() {
         <Link to={`/reports/${(scenario as any).reports?.id}`} className="text-xs text-muted-foreground inline-flex items-center gap-1 hover:text-foreground">
           <ArrowLeft className="h-3 w-3" /> {(scenario as any).reports?.name}
         </Link>
-        <ScenarioMeta s={scenario} />
+        <ScenarioMeta s={scenario} rtb={rtb} />
 
         {(() => {
           // Tolerances / Add-Remove must use configured KPIs only.
@@ -1426,7 +1896,7 @@ export default function ScenarioDetail() {
           </DialogContent>
         </Dialog>
 
-        <FilterCombinations scenarioId={id!} reportId={(scenario as any).reports?.id} />
+        <FilterCombinations scenarioId={id!} reportId={(scenario as any).reports?.id} rtb={rtb} />
 
         <Tabs value={detailTab} onValueChange={setDetailTab}>
           <TabsList>
@@ -1484,6 +1954,7 @@ export default function ScenarioDetail() {
                     scenarioId={id!}
                     scriptId={script?.id}
                     kind="main"
+                    rtb={rtb}
                     onRestore={(v) => {
                       setCode(v.playwright_code || "");
                       setSpec(JSON.stringify(v.assertion_spec || {}, null, 2));
@@ -1495,7 +1966,7 @@ export default function ScenarioDetail() {
                     {hasMainCode ? <RotateCcw className="h-3 w-3 mr-1" /> : <Wand2 className="h-3 w-3 mr-1" />}
                     {genScript.isPending ? genMainPending : genMainLabel}
                   </Button>
-                  <Button size="sm" onClick={saveScript}>Save</Button>
+                  <Button size="sm" onClick={() => void saveScript()}>Save</Button>
                 </div>
               </CardHeader>
               <CardContent className="space-y-2">
@@ -1509,42 +1980,55 @@ export default function ScenarioDetail() {
               liveUrl={liveUrl}
               runError={runError}
               runResult={runResult}
+              actionsDisabled={false}
+              actionsTitle={undefined}
               extra={
-                <>
-                  <div className="flex items-center gap-1 ml-2 border border-border rounded px-2 py-1">
-                    <span className="text-[10px] uppercase text-muted-foreground">Max retries</span>
-                    <Input type="number" min={1} max={50} value={maxRetries} onChange={(e) => setMaxRetries(Number(e.target.value) || 1)} className="h-7 w-16 text-xs" disabled={autoHealing} />
-                    <Button size="sm" disabled={autoHealing || !!running} onClick={autoHeal}>
-                      <Sparkles className="h-3 w-3 mr-1" />{autoHealing ? "Auto-healing…" : "Auto-heal"}
-                    </Button>
-                  </div>
-                </>
+                !rtb ? (
+                  <>
+                    <div className="flex items-center gap-1 ml-2 border border-border rounded px-2 py-1">
+                      <span className="text-[10px] uppercase text-muted-foreground">Max retries</span>
+                      <Input type="number" min={1} max={50} value={maxRetries} onChange={(e) => setMaxRetries(Number(e.target.value) || 1)} className="h-7 w-16 text-xs" disabled={autoHealing || rtb} />
+                      <Button size="sm" disabled={rtb || autoHealing || !!running} title={rtb ? NOT_MIGRATED : undefined} onClick={autoHeal}>
+                        <Sparkles className="h-3 w-3 mr-1" />{autoHealing ? "Auto-healing…" : "Auto-heal"}
+                      </Button>
+                    </div>
+                  </>
+                ) : null
               }
               footer={
-                <>
-                  {autoHealLog.length > 0 && (
-                    <div className="rounded border border-border bg-secondary/30 text-[11px] p-2 mono max-h-48 overflow-auto">
-                      <div className="font-semibold mb-1 text-foreground">Auto-heal log</div>
-                      {autoHealLog.map((l, i) => <div key={i} className="text-muted-foreground whitespace-pre-wrap">{l}</div>)}
-                    </div>
-                  )}
-                  {healProposal && (
-                    <div className="rounded border border-primary/40 bg-primary/5 text-xs p-3 space-y-2">
-                      <div className="flex items-center justify-between">
-                        <div className="font-semibold text-foreground">Healing proposal</div>
-                        <div className="flex gap-2">
-                          <Button size="sm" variant="ghost" onClick={() => setHealProposal(null)}><X className="h-3 w-3 mr-1" />Reject</Button>
-                          <Button size="sm" onClick={approveHeal}><Check className="h-3 w-3 mr-1" />Approve & save</Button>
-                        </div>
+                !rtb ? (
+                  <>
+                    {autoHealLog.length > 0 && (
+                      <div className="rounded border border-border bg-secondary/30 text-[11px] p-2 mono max-h-48 overflow-auto">
+                        <div className="font-semibold mb-1 text-foreground">Auto-heal log</div>
+                        {autoHealLog.map((l, i) => <div key={i} className="text-muted-foreground whitespace-pre-wrap">{l}</div>)}
                       </div>
-                      {healProposal.rationale && <div className="text-muted-foreground whitespace-pre-wrap">{healProposal.rationale}</div>}
-                      {!!healProposal.changes?.length && (
-                        <ul className="list-disc pl-5 text-muted-foreground">{healProposal.changes.map((c, i) => <li key={i}>{c}</li>)}</ul>
-                      )}
-                      <pre className="mono text-[10px] p-2 rounded bg-secondary/40 overflow-auto max-h-80 border border-border">{healProposal.patched_playwright_code}</pre>
-                    </div>
-                  )}
-                </>
+                    )}
+                    {healProposal && (
+                      <div className="rounded border border-primary/40 bg-primary/5 text-xs p-3 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <div className="font-semibold text-foreground">Healing proposal</div>
+                          <div className="flex gap-2">
+                            <Button size="sm" variant="ghost" onClick={() => setHealProposal(null)}><X className="h-3 w-3 mr-1" />Reject</Button>
+                            <Button
+                              size="sm"
+                              disabled={rtb}
+                              title={rtb ? NOT_MIGRATED : undefined}
+                              onClick={approveHeal}
+                            >
+                              <Check className="h-3 w-3 mr-1" />Approve & save
+                            </Button>
+                          </div>
+                        </div>
+                        {healProposal.rationale && <div className="text-muted-foreground whitespace-pre-wrap">{healProposal.rationale}</div>}
+                        {!!healProposal.changes?.length && (
+                          <ul className="list-disc pl-5 text-muted-foreground">{healProposal.changes.map((c, i) => <li key={i}>{c}</li>)}</ul>
+                        )}
+                        <pre className="mono text-[10px] p-2 rounded bg-secondary/40 overflow-auto max-h-80 border border-border">{healProposal.patched_playwright_code}</pre>
+                      </div>
+                    )}
+                  </>
+                ) : null
               }
             />
           </TabsContent>
@@ -1562,6 +2046,7 @@ export default function ScenarioDetail() {
                       scenarioId={id!}
                       scriptId={script?.id}
                       kind="reference"
+                      rtb={rtb}
                       onRestore={(v) => {
                         const as: any = v.assertion_spec || {};
                         setRefCode(as.__reference_playwright_code || "");
@@ -1588,7 +2073,7 @@ export default function ScenarioDetail() {
                     >
                       <RotateCcw className="h-3 w-3 mr-1" />Sync from main (swap URL)
                     </Button>
-                    <Button size="sm" onClick={saveScript}>Save</Button>
+                    <Button size="sm" onClick={() => void saveScript({ updateReferenceCode: true })}>Save</Button>
                   </div>
                 </CardHeader>
                 <CardContent className="space-y-2">
@@ -1648,6 +2133,8 @@ export default function ScenarioDetail() {
                 liveUrl={refLiveUrl}
                 runError={refRunError}
                 runResult={refRunResult}
+                actionsDisabled={false}
+                actionsTitle={undefined}
               />
             </TabsContent>
           )}
@@ -1707,9 +2194,10 @@ export default function ScenarioDetail() {
                     open={newTplOpen}
                     onOpenChange={setNewTplOpen}
                     reportId={(scenario as any).reports?.id}
+                    rtb={rtb}
                     onCreated={(newId) => { setTplId(newId); qc.invalidateQueries({ queryKey: ["sql-templates-bind"] }); }}
                   />
-                  <Button size="sm" onClick={saveScript} variant="outline">Save binding</Button>
+                  <Button size="sm" onClick={() => void saveScript()} variant="outline">Save binding</Button>
                   <Button size="sm" disabled={!tplId || sqlRunning} onClick={runSql}>
                     <Play className="h-3 w-3 mr-1" />{sqlRunning ? "Running…" : "Run SQL"}
                   </Button>
@@ -2018,14 +2506,19 @@ export default function ScenarioDetail() {
             )}
             <div className="divide-y divide-border">
               {historyRows.map((r: any) => {
-                const shown = r.status;
+                // Prefer API/derived status (RTB latest-results recomputes from
+                // payloads). Fall back to stored status for legacy meta rows.
+                const shown = r.status || "pending";
                 return (
                 <div key={r.id} className="flex items-center gap-3 py-2 text-xs hover:bg-secondary/30 px-2 rounded">
                   <Link to={r.run_id ? `/runs/${r.run_id}` : "#"} className="flex items-center gap-3 flex-1 min-w-0">
                     <span className={`mono uppercase text-[10px] px-1.5 py-0.5 rounded ${shown === "pass" ? "bg-emerald-500/15 text-emerald-500" : shown === "fail" ? "bg-destructive/15 text-destructive" : "bg-secondary text-muted-foreground"}`}>{shown}</span>
                     <span className="mono text-muted-foreground">{new Date(r.created_at).toLocaleString()}</span>
-                    <span className="flex-1 truncate text-muted-foreground">{r.analysis || (r.actual ? JSON.stringify(r.actual).slice(0, 120) : "—")}</span>
+                    <span className="flex-1 truncate text-muted-foreground">
+                      {r.analysis || (r.actual ? JSON.stringify(r.actual).slice(0, 120) : (r.has_analysis ? "…" : "—"))}
+                    </span>
                     {r.run_id && <span className="mono text-muted-foreground">run {r.run_id.slice(0, 8)}</span>}
+                    <ResultScreenshotLink result={r} />
                   </Link>
                   <button
                     type="button"
@@ -2101,7 +2594,7 @@ export default function ScenarioDetail() {
 
 
 function RuntimeBlock({
-  title, running, onRun, liveUrl, runError, runResult, extra, footer,
+  title, running, onRun, liveUrl, runError, runResult, extra, footer, actionsDisabled = false, actionsTitle,
 }: {
   title: string;
   running: null | "headed" | "headless";
@@ -2111,14 +2604,16 @@ function RuntimeBlock({
   runResult: any;
   extra?: React.ReactNode;
   footer?: React.ReactNode;
+  actionsDisabled?: boolean;
+  actionsTitle?: string;
 }) {
   return (
     <Card>
       <CardHeader className="pb-2"><CardTitle className="text-sm">{title}</CardTitle></CardHeader>
       <CardContent className="space-y-3">
         <div className="flex gap-2 flex-wrap items-center">
-          <Button disabled={!!running} onClick={() => onRun("headless")}><Play className="h-3 w-3 mr-1" />{running === "headless" ? "Running…" : "Run headless"}</Button>
-          <Button variant="secondary" disabled={!!running} onClick={() => onRun("headed")}>
+          <Button disabled={!!running || actionsDisabled} title={actionsDisabled ? actionsTitle : undefined} onClick={() => onRun("headless")}><Play className="h-3 w-3 mr-1" />{running === "headless" ? "Running…" : "Run headless"}</Button>
+          <Button variant="secondary" disabled={!!running || actionsDisabled} title={actionsDisabled ? actionsTitle : undefined} onClick={() => onRun("headed")}>
             <Play className="h-3 w-3 mr-1" />{running === "headed" ? "Running headed…" : "Run headed"}
           </Button>
           {extra}
@@ -2142,7 +2637,13 @@ function RuntimeBlock({
         )}
         {runResult && !runError && (
           <div className="space-y-2">
-            {(runResult.screenshot_url || runResult.screenshot_b64 || runResult.extracted?.screenshot) && (
+            {runResult.__rtb_screenshot_expired && (
+              <p className="text-xs text-muted-foreground">Screenshot expired</p>
+            )}
+            {Object.values(runResult.__rtb_screenshot_urls || {}).map((src: any, i: number) => (
+              <img key={i} src={src} alt="Final screenshot" className="w-full rounded border border-border" />
+            ))}
+            {!runResult.__rtb_test_result_ids && (runResult.screenshot_url || runResult.screenshot_b64 || runResult.extracted?.screenshot) && (
               <img src={runResult.screenshot_url || `data:image/png;base64,${runResult.screenshot_b64 || runResult.extracted?.screenshot}`} alt="Final screenshot" className="w-full rounded border border-border" />
             )}
             {runResult.extracted && (
@@ -2431,54 +2932,11 @@ function ComparisonTable({ expected, actual, diff, leftLabel, rightLabel, scenar
   );
 }
 
-const KPI_SKIP_KEYS = new Set([
-  "filters_applied", "nbrx_elements_found", "extraction_error", "raw_value", "raw_extraction",
-  "screenshot", "screenshot_b64", "screenshot_url", "error", "ok", "note",
-  "title", "url", "result", "extracted", "report_url", "debug", "page_snapshot",
-  "provider", "screenshot_b64", "live_url", "requested_mode", "fallback_reason",
-]);
-
-/** Playwright / a11y locator fields — not KPI numbers. */
-const KPI_META_KEYS = new Set([
-  "combo_id", "combination_id", "requested_filters", "filter_verification", "execution_status", "execution", "created_at", "run_id", "result_id",
-  "via", "role", "nth", "selector", "locator", "snapshot", "clicked", "opened",
-  "option", "clickedText", "job_id", "source", "filter", "filters",
-  // Filter / scrape bookkeeping — not the grid or graph payload.
-  "metric", "time_bucket", "timebucket", "navigation", "area", "region", "territory",
-  "time_grain", "time_grain_retry", "chart_title", "show_data_error", "mstr_error_dismissed",
-  "tabledata_rejected", "filters_applied", "dossier_ready",
-  "periods", "missing", "unparsed_periods", "consecutive", "trend_error", "grains",
-  "show_data_debug", "show_data_error", "extract_via", "first_col0", "selected_grain",
-  "time_grain_click", "grain_retries", "headers", "tableData", "tabledata",
-  // Reference-script dumps nested under values — not comparable KPI cells.
-  "dates", "dates_iso", "log", "timings", "on_screen_selection",
-]);
-
 const STRUCTURED_KPI_KEYS = new Set([
   "grid", "graph", "data", "table", "tabledata", "series", "chart", "rows",
   "heatmap", "viz", "dataset",
 ]);
 
-const KPI_NOISE_NORM = new Set(
-  [...KPI_SKIP_KEYS, ...KPI_META_KEYS].map((k) => k.toLowerCase().replace(/[^a-z0-9]/g, "")),
-);
-
-function isKpiNoiseKey(k: string) {
-  const raw = String(k || "");
-  if (!raw || raw.startsWith("__")) return true;
-  if (KPI_SKIP_KEYS.has(raw) || KPI_META_KEYS.has(raw)) return true;
-  if (
-    /(?:^|[_\s-])(grid_ready|show_data|show_data_debug|show_data_error|open_result|navigation|filters_applied|popup_debug|debug)$/i.test(raw) ||
-    /_(grid_ready|show_data|show_data_debug|show_data_error|open_result|navigation|filters_applied|popup_debug|debug)$/i.test(raw)
-  ) return true;
-  return KPI_NOISE_NORM.has(raw.toLowerCase().replace(/[^a-z0-9]/g, ""));
-}
-
-function looksLikeLocatorJunk(v: any): boolean {
-  if (typeof v !== "string") return false;
-  const s = v.trim().toLowerCase();
-  return s.startsWith("aria-") || s === "via" || s.includes("locator") || s.includes("row-grid");
-}
 
 /** Same label persist + sync must use. Empty combo.label used to become Filter #N in the UI and combo_N in history. */
 function comboPersistLabel(combo: any, idx: number): string {
@@ -2491,32 +2949,6 @@ function storedRowFilterLabel(row: any): string {
 
 function matchStoredComboRow(runRows: any[], combo: any, idx: number, liveLabel: string) {
   return matchCombination([combo], combo, runRows || []);
-}
-
-function looksLikeComboLabel(k: string) {
-  return / \/ /.test(k) || /^combo[_ ]?\d+/i.test(k) || /^filter #\d+/i.test(k);
-}
-
-/** Primitive, array, or graph-series object. Not a Playwright locator. */
-function unwrapKpiLeaf(v: any): any {
-  if (v === null || v === undefined || typeof v === "boolean") return undefined;
-  if (looksLikeLocatorJunk(v)) return undefined;
-  if (typeof v === "number" || typeof v === "string") return v;
-  if (Array.isArray(v)) return v.length ? v : undefined;
-  if (typeof v !== "object") return undefined;
-  if (v.value !== undefined) {
-    const inner = unwrapKpiLeaf(v.value);
-    if (inner !== undefined) return inner;
-  }
-  const keys = Object.keys(v).filter((k) => !isKpiNoiseKey(k));
-  if (!keys.length) return undefined;
-  if (keys.some((k) => looksLikeComboLabel(k))) return undefined;
-  const cleaned: Record<string, any> = {};
-  for (const k of keys) {
-    const u = unwrapKpiLeaf(v[k]);
-    if (u !== undefined) cleaned[k] = u;
-  }
-  return Object.keys(cleaned).length ? cleaned : undefined;
 }
 
 function findNamedKpi(node: any, name: string, depth = 0): any {
@@ -2876,37 +3308,6 @@ function resultKpiNames(
   return names;
 }
 
-function extractKpisFromBlock(block: any): Record<string, any> {
-  if (!block || typeof block !== "object" || Array.isArray(block)) return {};
-  const out: Record<string, any> = {};
-  for (const [k, v] of Object.entries(block)) {
-    if (k.startsWith("__")) continue;
-    if ((k === "extracted" || k === "result" || k === "results") && v && typeof v === "object" && !Array.isArray(v)) {
-      Object.assign(out, extractKpisFromBlock(v));
-      continue;
-    }
-    if (isKpiNoiseKey(k)) continue;
-    if (v && typeof v === "object" && !Array.isArray(v) && (looksLikeComboLabel(k) || Object.keys(extractKpisFromBlock(v)).length)) {
-      const nested = extractKpisFromBlock(v);
-      if (looksLikeComboLabel(k) && Object.keys(nested).length) {
-        Object.assign(out, nested);
-        continue;
-      }
-    }
-    const leaf = unwrapKpiLeaf(v);
-    if (leaf !== undefined && !looksLikeComboLabel(k)) out[k] = leaf;
-  }
-  const td = block.tableData || block.tabledata;
-  if (td && !out.tableData) out.tableData = td;
-  if (Object.keys(out).length) return out;
-  const nested = Object.entries(block).filter(([k, v]) => {
-    if (isKpiNoiseKey(k) && k !== "extracted" && k !== "result" && k !== "results") return false;
-    return !!v && typeof v === "object" && !Array.isArray(v);
-  });
-  if (nested.length === 1) return extractKpisFromBlock(nested[0][1]);
-  return out;
-}
-
 function flattenResultRoot(c: any): any {
   if (c?.results_by_id && Object.keys(c.results_by_id).length) return c.results_by_id;
   if (!c || typeof c !== "object" || Array.isArray(c)) return null;
@@ -2983,38 +3384,6 @@ function kpiMapFromStored(actual: any): Record<string, any> | null {
   }
   const flat = extractKpisFromBlock(actual);
   return Object.keys(flat).length ? flat : null;
-}
-
-function extractKpisFromRun(rr: any): Record<string, any> | null {
-  if (!rr) return null;
-  const candidates = [
-    rr?.extracted?.result?.kpis,
-    rr?.extracted?.result?.extracted,
-    rr?.extracted?.result,
-    rr?.extracted?.kpis,
-    rr?.extracted?.extracted,
-    rr?.result?.extracted,
-    rr?.result,
-    rr?.extracted,
-    rr,
-  ];
-  for (const ex of candidates) {
-    if (!ex || typeof ex !== "object" || Array.isArray(ex)) continue;
-    if (ex.kpis && typeof ex.kpis === "object" && !Array.isArray(ex.kpis)) {
-      const fromKpis = extractKpisFromBlock(ex.kpis);
-      if (Object.keys(fromKpis).length) return fromKpis;
-    }
-    const flat = extractKpisFromBlock(ex);
-    if (Object.keys(flat).length) return flat;
-    const comboKeys = Object.keys(ex).filter((k) => !k.startsWith("__") && !isKpiNoiseKey(k));
-    const comboBlocks = comboKeys.filter((k) => ex[k] && typeof ex[k] === "object" && !Array.isArray(ex[k]));
-    if (comboBlocks.length && comboBlocks.length === comboKeys.length) {
-      const merged: Record<string, any> = {};
-      for (const ck of comboBlocks) Object.assign(merged, extractKpisFromBlock(ex[ck]));
-      if (Object.keys(merged).length) return merged;
-    }
-  }
-  return null;
 }
 
 function expectedValuesFromStoredRow(row: any): Record<string, any> {
@@ -3257,22 +3626,37 @@ async function persistWarehouseExpected(opts: {
   sqlByCombo?: Record<string, any>;
   sqlResult?: any;
   tolerances?: Record<string, Tolerance>;
+  rtb?: boolean;
 }): Promise<boolean> {
-  const { scenarioId, reportId, combos, sqlByCombo, sqlResult, tolerances, targetRunId } = opts;
+  const { scenarioId, reportId, combos, sqlByCombo, sqlResult, tolerances, targetRunId, rtb } = opts;
   if (!scenarioId) return false;
   const latestRunId = targetRunId;
   if (!latestRunId) return false;
-  let runRows = latestRunId ? await collectPages<any>((start, end) => supabase.from("test_results")
-    .select("id, run_id, expected, actual, status").eq("scenario_id", scenarioId)
-    .eq("run_id", latestRunId).order("id").range(start, end)) : [];
+  // T7: RTB path uses Python list + results/sync (never supabase writes).
+  let runRows: any[] = [];
+  if (rtb) {
+    runRows = (await fetchRunResults(scenarioId, latestRunId)).items || [];
+  } else {
+    runRows = await collectPages<any>((start, end) => supabase.from("test_results")
+      .select("id, run_id, expected, actual, status").eq("scenario_id", scenarioId)
+      .eq("run_id", latestRunId).order("id").range(start, end));
+  }
 
   if (!runRows.length) return false;
 
+  const syncRows: Array<{
+    id: string;
+    status: string;
+    actual?: Record<string, unknown> | null;
+    expected?: Record<string, unknown> | null;
+    diff?: unknown;
+    analysis?: string | null;
+  }> = [];
   let updated = 0;
   const targets = combos?.length ? combos : [null];
   for (let i = 0; i < targets.length; i++) {
     const c = targets[i];
-    const label = c ? comboPersistLabel(c, i) : storedRowFilterLabel(runRows[0]);
+    const label = c ? comboPersistLabel(c, i) : storedPropFilterLabel(runRows[0]);
     const sqlRes = c ? sqlByCombo?.[c.id] : sqlResult;
     if (!sqlRes?.ok) continue;
     const existing = c ? matchStoredComboRow(runRows, c, i, label) : runRows[0];
@@ -3297,6 +3681,18 @@ async function persistWarehouseExpected(opts: {
     if (!Object.keys(expectedValues).length) continue;
     const expected = { combo_id: prevExpected.combo_id || c?.id, requested_filters: prevExpected.requested_filters || c?.filters || {}, source: "warehouse_sql", filter: label || prevExpected.filter, values: expectedValues };
     const status = outcomeStatus(deriveExecutionOutcome({ ...existing, status: existing.status === "pending" ? undefined : existing.status, expected }, statusFromKpis(actualValues, expectedValues, tolerances)));
+    if (rtb) {
+      syncRows.push({
+        id: existing.id,
+        status,
+        actual: existing.actual ?? null,
+        expected,
+        diff: null,
+        analysis: "Updated from warehouse SQL",
+      });
+      updated += 1;
+      continue;
+    }
     const { error } = await supabase.from("test_results").update({
       status,
       expected,
@@ -3305,6 +3701,11 @@ async function persistWarehouseExpected(opts: {
     }).eq("id", existing.id);
     if (error) throw error;
     updated += 1;
+  }
+  if (rtb) {
+    if (!syncRows.length) return false;
+    await syncScenarioResultsApi(scenarioId, { run_id: latestRunId, rows: syncRows });
+    return true;
   }
   if (updated && latestRunId) {
     const allRows = await collectPages<any>((start, end) => supabase.from("test_results").select("id,actual,expected,diff,status").eq("run_id", latestRunId).order("id").range(start, end));
@@ -3929,9 +4330,9 @@ function FilterComparisonTable({
                             size="sm"
                             variant="outline"
                             className="h-6 px-2 text-[10px]"
-                            disabled={!!runningComboId}
+                            disabled={!!runningComboId || isRtbAuth()}
                             onClick={() => onRunCombo(combo, idx)}
-                            title="Re-run the script for this filter combination only"
+                            title={isRtbAuth() ? NOT_MIGRATED : "Re-run the script for this filter combination only"}
                           >
                             <Play className="h-3 w-3 mr-1" />
                             {runningComboId === combo.id ? "Running…" : "Run"}
@@ -4164,23 +4565,31 @@ function KpiRowsTable({
 
 
 
-function ScenarioMeta({ s }: { s: any }) {
+function ScenarioMeta({ s, rtb = false }: { s: any; rtb?: boolean }) {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const [duping, setDuping] = useState(false);
   const update = async (patch: any) => {
-    await supabase.from("scenarios").update(patch).eq("id", s.id);
-    qc.invalidateQueries({ queryKey: ["scenario", s.id] });
+    try {
+      if (rtb) {
+        await patchScenarioMeta(s.id, patch);
+      } else {
+        await supabase.from("scenarios").update(patch).eq("id", s.id);
+      }
+      qc.invalidateQueries({ queryKey: ["scenario", s.id] });
+    } catch (e: any) {
+      toast.error(e instanceof ApiError ? e.code : (e?.message || "Update failed"));
+    }
   };
   const dup = async () => {
     setDuping(true);
     try {
-      const copy = await duplicateScenario(s.id);
+      const copy = rtb ? await duplicateScenarioById(s.id) : await duplicateScenario(s.id);
       toast.success(`Duplicated as "${copy.title}"`);
       qc.invalidateQueries({ queryKey: ["scenarios", s.report_id] });
       navigate(`/scenarios/${copy.id}`);
     } catch (e: any) {
-      toast.error(e?.message || "Duplicate failed");
+      toast.error(e instanceof ApiError ? e.code : (e?.message || "Duplicate failed"));
     } finally {
       setDuping(false);
     }
@@ -4219,17 +4628,20 @@ function ScenarioMeta({ s }: { s: any }) {
           {duping ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <Copy className="h-3 w-3 mr-1" />}
           Duplicate
         </Button>
-        <ScenarioHistory scenarioId={s.id} onRestore={(v) => update({ title: v.title, description: v.description, criticality: v.criticality, type: v.type, status: v.status, deferred: v.deferred })} />
+        <ScenarioHistory scenarioId={s.id} rtb={rtb} onRestore={(v) => update({ title: v.title, description: v.description, criticality: v.criticality, type: v.type, status: v.status, deferred: v.deferred })} />
       </div>
     </div>
   );
 }
 
-function ScenarioHistory({ scenarioId, onRestore }: { scenarioId: string; onRestore: (v: any) => void }) {
+function ScenarioHistory({ scenarioId, onRestore, rtb = false }: { scenarioId: string; onRestore: (v: any) => void; rtb?: boolean }) {
   const [open, setOpen] = useState(false);
   const { data: versions } = useQuery({
-    queryKey: ["scenario-versions", scenarioId, open],
-    queryFn: async () => (await supabase.from("scenario_versions").select("*").eq("scenario_id", scenarioId).order("version", { ascending: false })).data ?? [],
+    queryKey: ["scenario-versions", scenarioId, open, rtb],
+    queryFn: async () => {
+      if (rtb) return (await listScenarioVersions(scenarioId)).items;
+      return (await supabase.from("scenario_versions").select("*").eq("scenario_id", scenarioId).order("version", { ascending: false })).data ?? [];
+    },
     enabled: open,
   });
   return (
@@ -4270,16 +4682,23 @@ function ScriptHistory({
   scriptId,
   kind = "main",
   onRestore,
+  rtb = false,
 }: {
   scenarioId: string;
   scriptId?: string;
   kind?: "main" | "reference";
   onRestore: (v: any) => void;
+  rtb?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const { data: versions } = useQuery({
-    queryKey: ["script-versions", scenarioId, scriptId, kind, open],
+    queryKey: ["script-versions", scenarioId, scriptId, kind, open, rtb],
     queryFn: async () => {
+      if (rtb) {
+        const meta = (await listScriptVersions(scenarioId)).items;
+        // Load bodies on demand when restoring; list stays meta-only.
+        return meta;
+      }
       const q = supabase.from("script_versions").select("*").eq("scenario_id", scenarioId);
       const filtered = scriptId ? q.eq("script_id", scriptId) : q;
       return (await filtered.order("version", { ascending: false })).data ?? [];
@@ -4287,6 +4706,15 @@ function ScriptHistory({
     enabled: open,
   });
   const title = kind === "reference" ? "Reference script version history" : "Test script version history";
+  const restoreVersion = async (v: any) => {
+    if (rtb) {
+      const full = await fetchScriptVersion(scenarioId, v.id);
+      onRestore(full);
+    } else {
+      onRestore(v);
+    }
+    setOpen(false);
+  };
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
@@ -4311,7 +4739,7 @@ function ScriptHistory({
                     type="button"
                     size="sm"
                     className="h-8 shrink-0 px-3 text-xs"
-                    onClick={() => { onRestore(v); setOpen(false); }}
+                    onClick={() => { void restoreVersion(v); }}
                   >
                     <Undo2 className="h-3.5 w-3.5" />
                     Use this version
@@ -4333,7 +4761,7 @@ function ScriptHistory({
 }
 
 
-function NewSqlTemplateInline({ reportId, onCreated, open: openProp, onOpenChange }: { reportId?: string; onCreated: (id: string) => void; open?: boolean; onOpenChange?: (o: boolean) => void }) {
+function NewSqlTemplateInline({ reportId, onCreated, open: openProp, onOpenChange, rtb = false }: { reportId?: string; onCreated: (id: string) => void; open?: boolean; onOpenChange?: (o: boolean) => void; rtb?: boolean }) {
   const [openInner, setOpenInner] = useState(false);
   const open = openProp ?? openInner;
   const setOpen = (o: boolean) => { onOpenChange ? onOpenChange(o) : setOpenInner(o); };
@@ -4342,13 +4770,29 @@ function NewSqlTemplateInline({ reportId, onCreated, open: openProp, onOpenChang
   const [scope, setScope] = useState<"project" | "report">("report");
   const save = async () => {
     if (!name || !sql) return toast.error("Name and SQL required");
-    const { data, error } = await supabase.from("sql_templates").insert({
-      name, sql_text: sql, scope, report_id: scope === "report" ? reportId : null,
-    }).select().single();
-    if (error) return toast.error(error.message);
-    toast.success("Template created");
-    setName(""); setSql(""); setOpen(false);
-    if (data?.id) onCreated(data.id);
+    try {
+      if (rtb) {
+        const data = await createSqlTemplate({
+          name,
+          sql_text: sql,
+          scope,
+          report_id: scope === "report" ? reportId || null : null,
+        });
+        toast.success("Template created");
+        setName(""); setSql(""); setOpen(false);
+        if (data?.id) onCreated(data.id);
+        return;
+      }
+      const { data, error } = await supabase.from("sql_templates").insert({
+        name, sql_text: sql, scope, report_id: scope === "report" ? reportId : null,
+      }).select().single();
+      if (error) return toast.error(error.message);
+      toast.success("Template created");
+      setName(""); setSql(""); setOpen(false);
+      if (data?.id) onCreated(data.id);
+    } catch (e: any) {
+      toast.error(e instanceof ApiError ? e.code : (e?.message || "Create failed"));
+    }
   };
   return (
     <Dialog open={open} onOpenChange={setOpen}>
@@ -4375,27 +4819,31 @@ type FilterPair = { label: string; value: string };
 type FilterCombo = { id: string; label: string | null; filters: Record<string, string> };
 type KeyMap = { id: string; fe_label: string; be_column: string };
 
-function FilterCombinations({ scenarioId, reportId }: { scenarioId: string; reportId?: string }) {
+function FilterCombinations({ scenarioId, reportId, rtb = false }: { scenarioId: string; reportId?: string; rtb?: boolean }) {
   const qc = useQueryClient();
   const { data: combos } = useQuery({
-    queryKey: ["scenario-filter-matrix", scenarioId],
-    queryFn: async () =>
-      ((await supabase
+    queryKey: ["scenario-filter-matrix", scenarioId, rtb],
+    queryFn: async () => {
+      if (rtb) return (await listFilterMatrix(scenarioId)).items as FilterCombo[];
+      return ((await supabase
         .from("scenario_filter_matrix")
         .select("id,label,filters")
         .eq("scenario_id", scenarioId)
-        .order("created_at", { ascending: true })).data ?? []) as FilterCombo[],
+        .order("created_at", { ascending: true })).data ?? []) as FilterCombo[];
+    },
   });
 
   const { data: keyMap } = useQuery({
-    queryKey: ["report-filter-key-map", reportId],
+    queryKey: ["report-filter-key-map", reportId, rtb],
     enabled: !!reportId,
-    queryFn: async () =>
-      ((await supabase
+    queryFn: async () => {
+      if (rtb) return (await listFilterKeyMap(reportId!)).items as KeyMap[];
+      return ((await supabase
         .from("scenario_filter_key_map")
         .select("id,fe_label,be_column")
         .eq("report_id", reportId!)
-        .order("created_at", { ascending: true })).data ?? []) as KeyMap[],
+        .order("created_at", { ascending: true })).data ?? []) as KeyMap[];
+    },
   });
 
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -4414,13 +4862,20 @@ function FilterCombinations({ scenarioId, reportId }: { scenarioId: string; repo
     if (!applyCombo || !reportId) return;
     setApplyBusy(true);
     try {
-      const res = await applyFilterComboToScope({
-        reportId,
-        scope: applyScope,
-        label: applyCombo.label,
-        filters: applyCombo.filters || {},
-        excludeScenarioId: scenarioId,
-      });
+      const res = rtb
+        ? await applyFilterComboApi(scenarioId, {
+            scope: applyScope,
+            combo_id: applyCombo.id,
+            label: applyCombo.label,
+            filters: applyCombo.filters || {},
+          })
+        : await applyFilterComboToScope({
+            reportId,
+            scope: applyScope,
+            label: applyCombo.label,
+            filters: applyCombo.filters || {},
+            excludeScenarioId: scenarioId,
+          });
       if (!res.targets) {
         toast.info("No other test cases found in this " + applyScope);
       } else if (!res.inserted) {
@@ -4433,7 +4888,7 @@ function FilterCombinations({ scenarioId, reportId }: { scenarioId: string; repo
       qc.invalidateQueries({ queryKey: ["scenario-filter-matrix"] });
       setApplyCombo(null);
     } catch (e: any) {
-      toast.error(e?.message || "Could not apply the combination");
+      toast.error(e instanceof ApiError ? e.code : (e?.message || "Could not apply the combination"));
     } finally {
       setApplyBusy(false);
     }
@@ -4443,18 +4898,20 @@ function FilterCombinations({ scenarioId, reportId }: { scenarioId: string; repo
     if (!reportId || !combos?.length) return;
     setApplyAllBusy(true);
     try {
-      const res = await applyAllFilterCombosToScope({
-        reportId,
-        scope: "report",
-        sourceScenarioId: scenarioId,
-        combos: combos.map((c) => ({ label: c.label, filters: c.filters || {} })),
-      });
+      const res = rtb
+        ? await applyAllFilterCombosApi(scenarioId, "report")
+        : await applyAllFilterCombosToScope({
+            reportId,
+            scope: "report",
+            sourceScenarioId: scenarioId,
+            combos: combos.map((c) => ({ label: c.label, filters: c.filters || {} })),
+          });
       if (!res.targets) toast.info("No other test cases found in this report");
       else if (!res.inserted) toast.info(`All ${res.targets} other case(s) already have these combinations`);
       else toast.success(`Applied ${combos.length} combination(s) across ${res.targets} case(s); ${res.inserted} row(s) added`);
       qc.invalidateQueries({ queryKey: ["scenario-filter-matrix"] });
     } catch (e: any) {
-      toast.error(e?.message || "Could not apply all combinations");
+      toast.error(e instanceof ApiError ? e.code : (e?.message || "Could not apply all combinations"));
     } finally {
       setApplyAllBusy(false);
     }
@@ -4502,32 +4959,51 @@ function FilterCombinations({ scenarioId, reportId }: { scenarioId: string; repo
       toast.error("This exact filter combination already exists");
       return;
     }
-    if (editingId) {
-      const { error } = await supabase
-        .from("scenario_filter_matrix")
-        .update({ label: label.trim() || null, filters })
-        .eq("id", editingId);
-      if (error) return toast.error(error.message);
-      toast.success("Filter combination updated");
-    } else {
-      const { error } = await supabase.from("scenario_filter_matrix").insert({
-        scenario_id: scenarioId,
-        label: label.trim() || null,
-        filters,
-      });
-      if (error) return toast.error(error.message);
-      toast.success("Filter combination added");
+    try {
+      if (editingId) {
+        if (rtb) {
+          await updateFilterCombo(scenarioId, editingId, { label: label.trim() || null, filters });
+        } else {
+          const { error } = await supabase
+            .from("scenario_filter_matrix")
+            .update({ label: label.trim() || null, filters })
+            .eq("id", editingId);
+          if (error) return toast.error(error.message);
+        }
+        toast.success("Filter combination updated");
+      } else if (rtb) {
+        await createFilterCombo(scenarioId, { label: label.trim() || null, filters });
+        toast.success("Filter combination added");
+      } else {
+        const { error } = await supabase.from("scenario_filter_matrix").insert({
+          scenario_id: scenarioId,
+          label: label.trim() || null,
+          filters,
+        });
+        if (error) return toast.error(error.message);
+        toast.success("Filter combination added");
+      }
+      reset();
+      setDialogOpen(false);
+      qc.invalidateQueries({ queryKey: ["scenario-filter-matrix", scenarioId] });
+    } catch (e: any) {
+      toast.error(e instanceof ApiError ? e.code : (e?.message || "Save failed"));
     }
-    reset();
-    setDialogOpen(false);
-    qc.invalidateQueries({ queryKey: ["scenario-filter-matrix", scenarioId] });
   };
 
   const deleteCombo = async (cid: string) => {
-    const { error } = await supabase.from("scenario_filter_matrix").delete().eq("id", cid);
-    if (error) return toast.error(error.message);
-    toast.success("Removed");
-    qc.invalidateQueries({ queryKey: ["scenario-filter-matrix", scenarioId] });
+    try {
+      if (rtb) {
+        await deleteFilterCombo(scenarioId, cid);
+      } else {
+        const { error } = await supabase.from("scenario_filter_matrix").delete().eq("id", cid);
+        if (error) return toast.error(error.message);
+      }
+      toast.success("Removed");
+      qc.invalidateQueries({ queryKey: ["scenario-filter-matrix", scenarioId] });
+    } catch (e: any) {
+      toast.error(e instanceof ApiError ? e.code : (e?.message || "Delete failed"));
+    }
   };
 
   const feLabels = (keyMap ?? []).map((k) => k.fe_label);
@@ -4735,6 +5211,7 @@ function FilterCombinations({ scenarioId, reportId }: { scenarioId: string; repo
           onOpenChange={setMapOpen}
           reportId={reportId}
           rows={keyMap ?? []}
+          rtb={rtb}
         />
 
         <PasteCombosDialog
@@ -4743,6 +5220,7 @@ function FilterCombinations({ scenarioId, reportId }: { scenarioId: string; repo
           scenarioId={scenarioId}
           reportId={reportId}
           feLabels={feLabels}
+          rtb={rtb}
           onImported={() => qc.invalidateQueries({ queryKey: ["scenario-filter-matrix", scenarioId] })}
         />
       </CardContent>
@@ -4757,6 +5235,7 @@ function PasteCombosDialog({
   reportId,
   feLabels,
   onImported,
+  rtb = false,
 }: {
   open: boolean;
   onOpenChange: (o: boolean) => void;
@@ -4764,6 +5243,7 @@ function PasteCombosDialog({
   reportId?: string;
   feLabels: string[];
   onImported: () => void;
+  rtb?: boolean;
 }) {
   const [text, setText] = useState("");
   const [headers, setHeaders] = useState<string[]>([]);
@@ -4835,6 +5315,42 @@ function PasteCombosDialog({
 
     setBusy(true);
     try {
+      if (rtb) {
+        let targetScenarioIds: string[] = [scenarioId];
+        if (scope === "report") {
+          if (!reportId) { toast.error("Report id missing"); return; }
+          const { fetchScreenScenarios } = await import("@/api/screens");
+          const listed = await fetchScreenScenarios(reportId, { limit: 500 });
+          targetScenarioIds = (listed.items || []).map((s: any) => s.id);
+          if (!targetScenarioIds.length) { toast.error("No scenarios in this report"); return; }
+        }
+        let inserted = 0;
+        let skipped = 0;
+        for (const sid of targetScenarioIds) {
+          const existing = (await listFilterMatrix(sid)).items || [];
+          const existSet = new Set(existing.map((c: any) => canonFilters(c.filters || {})));
+          for (const p of uniqueBase) {
+            const k = canonFilters(p.filters);
+            if (existSet.has(k)) { skipped++; continue; }
+            await createFilterCombo(sid, { label: p.label, filters: p.filters });
+            existSet.add(k);
+            inserted++;
+          }
+        }
+        if (!inserted) {
+          toast.error(`All ${uniqueBase.length} row${uniqueBase.length === 1 ? "" : "s"} already exist — nothing to import`);
+          return;
+        }
+        const scopeMsg = scope === "report" ? ` across ${targetScenarioIds.length} scenarios` : "";
+        toast.success(
+          `Imported ${inserted} combination${inserted === 1 ? "" : "s"}${scopeMsg}` +
+            (skipped ? ` · ${skipped} duplicate${skipped === 1 ? "" : "s"} skipped` : "")
+        );
+        onImported();
+        onOpenChange(false);
+        return;
+      }
+
       let targetScenarioIds: string[] = [scenarioId];
       if (scope === "report") {
         if (!reportId) { toast.error("Report id missing"); setBusy(false); return; }
@@ -4887,6 +5403,8 @@ function PasteCombosDialog({
       );
       onImported();
       onOpenChange(false);
+    } catch (e: any) {
+      toast.error(e instanceof ApiError ? e.code : (e?.message || "Import failed"));
     } finally {
       setBusy(false);
     }
@@ -5023,11 +5541,13 @@ function KeyMapDialog({
   onOpenChange,
   reportId,
   rows,
+  rtb = false,
 }: {
   open: boolean;
   onOpenChange: (o: boolean) => void;
   reportId?: string;
   rows: KeyMap[];
+  rtb?: boolean;
 }) {
   const qc = useQueryClient();
   const [editing, setEditing] = useState<Record<string, { fe_label: string; be_column: string }>>({});
@@ -5044,21 +5564,35 @@ function KeyMapDialog({
         throw new Error("Complete both fields for every mapping");
       }
       if (v.fe_label.trim() !== r.fe_label || v.be_column.trim() !== r.be_column) {
-        const { error } = await supabase
-          .from("scenario_filter_key_map")
-          .update({ fe_label: v.fe_label.trim(), be_column: v.be_column.trim() })
-          .eq("id", r.id);
-        if (error) throw new Error(error.message);
+        if (rtb) {
+          await updateFilterKeyMap(reportId, r.id, {
+            fe_label: v.fe_label.trim(),
+            be_column: v.be_column.trim(),
+          });
+        } else {
+          const { error } = await supabase
+            .from("scenario_filter_key_map")
+            .update({ fe_label: v.fe_label.trim(), be_column: v.be_column.trim() })
+            .eq("id", r.id);
+          if (error) throw new Error(error.message);
+        }
       }
     }
     if (newFe.trim() || newBe.trim()) {
       if (!newFe.trim() || !newBe.trim()) throw new Error("Complete both fields for the new mapping");
-      const { error } = await supabase.from("scenario_filter_key_map").insert({
-        report_id: reportId,
-        fe_label: newFe.trim(),
-        be_column: newBe.trim(),
-      });
-      if (error) throw new Error(error.message);
+      if (rtb) {
+        await createFilterKeyMap(reportId, {
+          fe_label: newFe.trim(),
+          be_column: newBe.trim(),
+        });
+      } else {
+        const { error } = await supabase.from("scenario_filter_key_map").insert({
+          report_id: reportId,
+          fe_label: newFe.trim(),
+          be_column: newBe.trim(),
+        });
+        if (error) throw new Error(error.message);
+      }
       setNewFe("");
       setNewBe("");
     }
@@ -5078,6 +5612,9 @@ function KeyMapDialog({
   };
 
   // Mapping is report-scoped; this pushes it to every other report in the workstream.
+  // Today (supabase): applyKeyMapToWorkstream in src/lib/applyScope.ts:180–232 —
+  // reads scenario_filter_key_map for this report, upserts into other reports in the
+  // same workstream (insert new fe_label / update be_column). No Deno function.
   const pushToWorkstream = async () => {
     if (!reportId) return;
     setPushBusy(true);
@@ -5086,18 +5623,23 @@ function KeyMapDialog({
       // it copied only the last saved DB rows, so editing a mapping and immediately
       // selecting Apply to all appeared to do nothing.
       await saveAllMappings();
-      const res = await applyKeyMapToWorkstream(reportId);
+      const res = rtb
+        ? await pushFilterKeyMapToWorkstream(reportId)
+        : await applyKeyMapToWorkstream(reportId);
+      const written = rtb
+        ? Number((res as any).written ?? ((res as any).inserted || 0) + ((res as any).updated || 0))
+        : Number(res.inserted || 0);
       if (!res.targets) {
         toast.info("No other reports found in this workstream");
-      } else if (!res.inserted) {
+      } else if (!written) {
         toast.info(`All ${res.targets} other report(s) already match this mapping`);
       } else {
-        toast.success(`Mapping applied to ${res.targets} other report(s) — ${res.inserted} entr(ies) written`);
+        toast.success(`Mapping applied to ${res.targets} other report(s) — ${written} entr(ies) written`);
       }
       qc.invalidateQueries({ queryKey: ["report-filter-key-map"] });
       qc.invalidateQueries({ queryKey: ["scenario-filter-key-map"] });
     } catch (e: any) {
-      toast.error(e?.message || "Could not apply the mapping");
+      toast.error(e instanceof ApiError ? e.code : (e?.message || "Could not apply the mapping"));
     } finally {
       setPushBusy(false);
     }
@@ -5126,16 +5668,24 @@ function KeyMapDialog({
       toast.error("Report not loaded");
       return;
     }
-    const { error } = await supabase.from("scenario_filter_key_map").insert({
-      report_id: reportId,
-      fe_label: fe,
-      be_column: be,
-    });
-    if (error) return toast.error(error.message);
-    toast.success("Mapping added");
-    setNewFe("");
-    setNewBe("");
-    invalidate();
+    try {
+      if (rtb) {
+        await createFilterKeyMap(reportId, { fe_label: fe, be_column: be });
+      } else {
+        const { error } = await supabase.from("scenario_filter_key_map").insert({
+          report_id: reportId,
+          fe_label: fe,
+          be_column: be,
+        });
+        if (error) return toast.error(error.message);
+      }
+      toast.success("Mapping added");
+      setNewFe("");
+      setNewBe("");
+      invalidate();
+    } catch (e: any) {
+      toast.error(e instanceof ApiError ? e.code : (e?.message || "Add failed"));
+    }
   };
 
   const saveRow = async (id: string) => {
@@ -5144,20 +5694,39 @@ function KeyMapDialog({
       toast.error("Both fields are required");
       return;
     }
-    const { error } = await supabase
-      .from("scenario_filter_key_map")
-      .update({ fe_label: v.fe_label.trim(), be_column: v.be_column.trim() })
-      .eq("id", id);
-    if (error) return toast.error(error.message);
-    toast.success("Mapping updated");
-    invalidate();
+    try {
+      if (rtb) {
+        await updateFilterKeyMap(reportId!, id, {
+          fe_label: v.fe_label.trim(),
+          be_column: v.be_column.trim(),
+        });
+      } else {
+        const { error } = await supabase
+          .from("scenario_filter_key_map")
+          .update({ fe_label: v.fe_label.trim(), be_column: v.be_column.trim() })
+          .eq("id", id);
+        if (error) return toast.error(error.message);
+      }
+      toast.success("Mapping updated");
+      invalidate();
+    } catch (e: any) {
+      toast.error(e instanceof ApiError ? e.code : (e?.message || "Update failed"));
+    }
   };
 
   const deleteRow = async (id: string) => {
-    const { error } = await supabase.from("scenario_filter_key_map").delete().eq("id", id);
-    if (error) return toast.error(error.message);
-    toast.success("Removed");
-    invalidate();
+    try {
+      if (rtb) {
+        await deleteFilterKeyMap(reportId!, id);
+      } else {
+        const { error } = await supabase.from("scenario_filter_key_map").delete().eq("id", id);
+        if (error) return toast.error(error.message);
+      }
+      toast.success("Removed");
+      invalidate();
+    } catch (e: any) {
+      toast.error(e instanceof ApiError ? e.code : (e?.message || "Delete failed"));
+    }
   };
 
   return (

@@ -4,6 +4,8 @@ import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, isToolUIPart, type UIMessage } from "ai";
 import { supabase } from "@/integrations/supabase/client";
 import { functionEndpoint, functionAuthHeaders } from "@/lib/functions";
+import { isRtbAuth } from "@/lib/authMode";
+import { fetchScriptAgentChat, scriptAgentChatUrl } from "@/api/scriptChat";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Button } from "@/components/ui/button";
 import { Conversation, ConversationContent, ConversationScrollButton } from "@/components/ai-elements/conversation";
@@ -26,9 +28,16 @@ type Props = {
 };
 
 export function ScriptAgentChat(props: Props) {
+  const rtb = isRtbAuth();
   const history = useQuery({
-    queryKey: ["script-agent-chat", props.scriptId], enabled: props.open, staleTime: 0,
+    queryKey: ["script-agent-chat", props.scriptId, props.target ?? "main", rtb],
+    enabled: props.open,
+    staleTime: 0,
     queryFn: async () => {
+      const target = props.target ?? "main";
+      if (rtb) {
+        return fetchScriptAgentChat(props.scriptId, target);
+      }
       const { data: auth } = await supabase.auth.getUser();
       if (!auth.user) throw new Error("Please sign in again.");
       const { data, error } = await supabase.from("script_agent_conversations").select("messages")
@@ -36,7 +45,6 @@ export function ScriptAgentChat(props: Props) {
       if (error) throw new Error(error.message);
       const raw = data?.messages;
       const parsed = parseConversationStore(raw);
-      const target = props.target ?? "main";
       const thread = parsed[target];
       return (Array.isArray(thread) ? thread : []) as UIMessage[];
     },
@@ -49,7 +57,7 @@ export function ScriptAgentChat(props: Props) {
       </SheetHeader>
       {history.isPending ? <div className="p-4"><Shimmer>Loading conversation…</Shimmer></div>
         : history.error && !history.data ? <div role="alert" className="p-4 text-sm text-destructive">{history.error.message}<Button variant="outline" size="sm" onClick={() => history.refetch()} className="mt-3">Retry loading</Button></div>
-        : <ChatSession key={props.scriptId} {...props} initialMessages={history.data || []} />}
+        : <ChatSession key={props.scriptId} {...props} initialMessages={history.data || []} rtb={rtb} />}
     </SheetContent>
   </Sheet>;
 }
@@ -61,14 +69,17 @@ function proposalFromOutput(output: unknown): ScriptProposal | null {
     ? value as ScriptProposal : null;
 }
 
-function ChatSession({ initialMessages, ...props }: Props & { initialMessages: UIMessage[] }) {
+function ChatSession({ initialMessages, rtb, ...props }: Props & { initialMessages: UIMessage[]; rtb: boolean }) {
   const current = useRef(props);
   current.current = props;
   const textarea = useRef<HTMLTextAreaElement>(null);
   const [input, setInput] = useState("");
   const [applied, setApplied] = useState<string | null>(null);
   const transport = useMemo(() => new DefaultChatTransport({
-    api: functionEndpoint("script-agent-chat"), headers: functionAuthHeaders,
+    api: rtb ? scriptAgentChatUrl(props.scriptId) : functionEndpoint("script-agent-chat"),
+    headers: rtb
+      ? () => ({ "X-RTB-Request": "1" })
+      : functionAuthHeaders,
     body: () => ({
       scriptId: current.current.scriptId,
       code: current.current.code,
@@ -76,14 +87,23 @@ function ChatSession({ initialMessages, ...props }: Props & { initialMessages: U
       target: current.current.target ?? "main",
     }),
     fetch: async (url, init) => {
-      const response = await fetch(url, init);
+      const headers = new Headers(init?.headers || {});
+      if (rtb) {
+        headers.set("X-RTB-Request", "1");
+      }
+      const response = await fetch(url, {
+        ...init,
+        headers,
+        // W7: cookie session for Python FastAPI
+        credentials: rtb ? "include" : (init?.credentials ?? "same-origin"),
+      });
       if (!response.ok) {
         const payload = await response.clone().json().catch(() => null);
         throw new Error(payload?.error || payload?.message || `Chat returned ${response.status}.`);
       }
       return response;
     },
-  }), []);
+  }), [rtb, props.scriptId]);
   const { messages, sendMessage, status, stop, error } = useChat({
     id: props.scriptId, messages: initialMessages, transport,
     onError: (err) => toast.error(err.message),

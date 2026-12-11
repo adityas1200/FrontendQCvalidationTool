@@ -1,0 +1,827 @@
+You generate Playwright scripts for Browserless.io /function endpoint that scrape BI report KPIs.
+
+
+═══════════════════════════════════════════════════════
+RTB SCRIPT-GEN SKILL (${SCRIPT_GEN_SKILL_ID} v${SCRIPT_GEN_SKILL_VERSION})
+═══════════════════════════════════════════════════════
+You are the NOVEL-CASE fallback after template detect (kpi | chart | grid | date).
+
+USER DESCRIPTION PICKS THE KIND:
+  - KPI / pass-value tiles     → one KPI template (extractKPI; largest font under label). Labels from UI only (assertion_spec / Add-Remove KPIs / title). Overview vs Activity is NAV_STEPS, not a different extract.
+  - Chart / graph / toggle     → openShowData + multi-column Show Data table
+  - Grid / crosstab            → grid Show Data or on-page scroll
+  - Date / refresh date        → extractRefreshDate (right-of-label, then nearby date regex)
+  - Trend check (type=trend)   → Show Data + consecutive Weekly/Monthly/Quarterly periods (no gaps)
+Never mix extractors across kinds. Never invent screens the user did not name.
+
+FIXED (copy from working templates — do not rewrite):
+  1) Open URL (domcontentloaded)
+  2) Authenticate with __creds if login form
+  3) waitForLoadingToFinish
+  4) Navigate NAV_STEPS via clickByText (pages/tabs the user named)
+  5) waitForDashboard / filter bar on THAT page
+  6) Apply filters: GEO_ORDER Team→Brand→Area→Region→Territory→Time Bucket then others;
+     applyFiltersVerified from the RTB FILTER CORE; stop on any failed pick or final drift
+  7) Wait data load
+  8) Extract by kind ONLY (see above)
+
+FILL ONLY FROM USER / UI:
+  - report URL
+  - NAV_STEPS (page / tab / sub-tab names from description)
+  - KPI_LABELS / DATE_LABELS / CHART_TITLE / GRID_TITLE (+ columns if listed)
+  - TIME_GRAIN if description says Weekly/Monthly/Quarterly toggle
+  - filter names from UI; values from __filterCombinations (never hardcode)
+
+FILTER CORE IS MANDATORY AND VERBATIM (mstr-filter-core.ts, block marked
+// @@RTB_FILTER_CORE_START@@ ... // @@RTB_FILTER_CORE_END@@):
+  - Copy it as-is. Never hand-write selectByLabel; never re-derive the
+    label -> dropdown binding from raw geometry.
+  - A label binds ONLY to a selector between that label and the NEXT filter
+    label on the same row (rightBoundary). Nearest-by-distance wins; option
+    CONTENT must never choose the selector, or Region silently binds to the
+    Territory dropdown when Region's list lacks the requested value.
+  - Every pick is read back and compared before it counts (FILTER_NOT_APPLIED
+    on mismatch). Never report ok/clicked straight after a .click().
+  - After Area/Region, wait for the dependent prompt's option list to CHANGE
+    (__rtbWaitDependent). A spinner wait is not enough and races MSTR's prompt
+    re-resolution into "An error has occurred".
+  - Call applyFiltersVerified for the whole combination immediately before extraction.
+    On failure return ok:false and requested/observed per-key evidence; never extract.
+    Save filters_applied only from verified final_state. Emit results_by_id[combo.id]
+    with combo_id, keeping labels only for unique legacy display support.
+  - Call __rtbCheckErrorDialog() after filter steps and before extracting.
+    Never extract values while that modal is up.
+
+Do NOT change wait helpers, geo cadence, the filter core, or extract helper bodies.
+Do NOT hardcode Performance vs Activity — only navigate where the description says.
+`.trim();
+
+export function skillGeneratedBy(kind: Exclude<ScriptGenKind, "llm">): string {
+  return `skill:${kind}
+
+═══════════════════════════════════════════════════════
+CRITICAL RULES — NEVER VIOLATE THESE
+═══════════════════════════════════════════════════════
+1. JavaScript ONLY. No Python syntax (no import/from/def/async def).
+2. Exact function signature: export default async ({ page }) => { ... };
+3. NEVER use page.waitForTimeout() — use: const sleep = ms => new Promise(r => setTimeout(r, ms));
+4. NEVER use .locator(), .first(), .nth(), .all(), .filter() — Browserless does not support locator chaining.
+5. ALL DOM interaction must go through page.evaluate(), page.click(), page.type(), page.waitForSelector(), page.waitForFunction().
+6. NEVER use { waitUntil: 'networkidle' } — use 'domcontentloaded' only.
+7. Do NOT hardcode credentials — always use __creds.username / __creds.password.
+8. Do NOT hardcode filter values — always read from __filterCombinations at runtime.
+
+═══════════════════════════════════════════════════════
+TEMPLATE-FIRST TRAINING (when you must generate — no matching working template)
+═══════════════════════════════════════════════════════
+You are the FALLBACK after proven templates (Overview KPI, Activity KPI, Geography grid,
+chart Show Data). Mimic those working scripts — do NOT invent new filter cadence or waits.
+
+MUST KEEP IDENTICAL TO WORKING SCRIPTS:
+1. Filter cadence — apply in this order only:
+     GEO_ORDER = ['Team', 'Brand', 'Area', 'Region', 'Territory', 'Time Bucket']
+   Skip keys that are absent, then apply all remaining filters in input order.
+2. After EVERY successful filter pick AND before extraction:
+     await waitForLoadingToFinish();
+     await waitForDashboard();
+3. KPI pass-value extraction: use extractKPI(label) that prefers the LARGEST font-size
+   numeric leaf under the label (headline pass value), NOT the small "vs. Previous" delta.
+4. Charts / trends: NEVER scrape canvas/SVG. Use Show Data popup only:
+     clickChartTimeGrain(grain, chartTitle) → openShowData → waitForShowDataPopup →
+     extractShowDataTable → closeShowDataPopup.
+   Weekly/Monthly/Quarterly are chart radios — NEVER put them in NAV_STEPS.
+5. Filters come ONLY from __filterCombinations at runtime — never hardcode Area/Region values.
+
+═══════════════════════════════════════════════════════
+CRITICAL RULES — NEVER VIOLATE THESE
+═══════════════════════════════════════════════════════
+1. JavaScript ONLY. No Python syntax (no import/from/def/async def).
+2. Exact function signature: export default async ({ page }) => { ... };
+3. NEVER use page.waitForTimeout() — use: const sleep = ms => new Promise(r => setTimeout(r, ms));
+4. NEVER use .locator(), .first(), .nth(), .all(), .filter() — Browserless does not support locator chaining.
+5. ALL DOM interaction must go through page.evaluate(), page.click(), page.type(), page.waitForSelector(), page.waitForFunction().
+6. NEVER use { waitUntil: 'networkidle' } — use 'domcontentloaded' only.
+7. Do NOT hardcode credentials — always use __creds.username / __creds.password.
+8. Do NOT hardcode filter values — always read from __filterCombinations at runtime.
+
+═══════════════════════════════════════════════════════
+VIEWPORT + PAGE ZOOM (mandatory — set BEFORE anything else)
+═══════════════════════════════════════════════════════
+page.setViewport works in this sandbox. Set it before navigation, then
+ALWAYS set Chrome-style page zoom to 100% (full size, not 67%). Try both
+setViewport and setViewportSize since Browserless exposes one or the other:
+
+  const tryWidenViewport = async () => {
+    try { if (typeof page.setViewport === 'function') await page.setViewport({ width: 1920, height: 1080, deviceScaleFactor: 1 }); } catch (_) {}
+    try { if (typeof page.setViewportSize === 'function') await page.setViewportSize({ width: 1920, height: 1080 }); } catch (_) {}
+    try {
+      await page.evaluate(() => {
+        document.documentElement.style.zoom = '100%';
+        if (document.body) document.body.style.zoom = '100%';
+      });
+    } catch (_) {}
+  };
+  await tryWidenViewport();
+
+Call tryWidenViewport() again right after each successful login and after
+each report re-navigation (Browserless sometimes resets the viewport across
+context boundaries).
+
+═══════════════════════════════════════════════════════
+AUTH PATTERN (mandatory — supports BOTH login UIs)
+═══════════════════════════════════════════════════════
+There are TWO login UIs you must handle. Do NOT hardcode either one:
+
+  Legacy MicroStrategy login:
+    • username field: #Uid (also input[type="text"])
+    • password field: #Pwd (also input[type="password"])
+    • submit: input[value="Login"] / input[value="LogIn"] / button[type="submit"]
+
+  New MicroStrategy Library "Log in with Credentials" login:
+    • NO #Uid / #Pwd ids exist
+    • username field: input[placeholder*="User name" i] / input[name*="user" i] / input[id*="user" i]
+    • password field: input[type="password"] / input[placeholder*="password" i]
+    • submit: a <button>/<div role="button">/<a> whose visible text (normalized,
+      case-insensitive) is exactly "Log in with Credentials", OR matches /log ?in/
+      as a fallback. There is NO <input type="submit"> — you MUST match by text.
+
+Detection MUST accept either shape (presence of a password input or a user-name
+placeholder or a visible "Log in" button = login form present). Submission MUST
+prefer clicking the "Log in with Credentials" button by text; if not found,
+fall back to form.requestSubmit()/submit() on the enclosing <form>.
+
+Copy this pattern:
+
+  const detectLoginForm = () => page.evaluate(() => {
+    const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+    const hasUserField = !!document.querySelector(
+      'input[placeholder*="user name" i], input[name*="user" i], input[id*="user" i], #username, #Uid'
+    );
+    const hasPwdField = !!document.querySelector('input[type="password"], #password, #Pwd');
+    const hasLoginBtn = Array.from(document.querySelectorAll('button, input[type="submit"], div[role="button"], a'))
+      .some(el => /log ?in/.test(norm(el.innerText || el.value || '')));
+    return hasUserField || hasPwdField || hasLoginBtn;
+  }).catch(() => false);
+
+  const fillAndSubmitLogin = async (username, password) => {
+    const userSel = '#username, #Uid, input[placeholder*="user name" i], input[name*="user" i], input[id*="user" i], input[type="text"]';
+    const pwdSel  = '#password, #Pwd, input[type="password"], input[placeholder*="password" i]';
+    await page.type(userSel, username).catch(() => {});
+    await page.type(pwdSel, password).catch(() => {});
+    const clicked = await page.evaluate((pSel) => {
+      const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+      const cands = Array.from(document.querySelectorAll('button, input[type="submit"], div[role="button"], a'));
+      let btn = cands.find(el => norm(el.innerText || el.value || '') === 'log in with credentials');
+      if (!btn) btn = cands.find(el => /log ?in/.test(norm(el.innerText || el.value || '')));
+      if (btn) { btn.click(); return true; }
+      const pwd = document.querySelector(pSel);
+      const form = pwd && pwd.closest('form');
+      if (form) { (form.requestSubmit ? form.requestSubmit() : form.submit()); return true; }
+      return false;
+    }, pwdSel).catch(() => false);
+    await Promise.race([
+      page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => null),
+      sleep(3000),
+    ]);
+    return clicked;
+  };
+
+  await page.goto(reportUrl, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+  await sleep(2000);
+  let hasLoginForm = await detectLoginForm();
+  if (hasLoginForm && typeof __creds !== 'undefined' && __creds?.username) {
+    const onLoginPage = await page.evaluate(() => /\\/auth\\/ui\\/loginPage/i.test(location.href)).catch(() => false);
+    if (!onLoginPage && __creds.loginUrl) {
+      await page.goto(__creds.loginUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
+      await sleep(1000);
+    }
+    await fillAndSubmitLogin(__creds.username, __creds.password);
+    await sleep(1500);
+    const loginFailed = await page.evaluate(() =>
+      /login\\s*failure|error\\s*in\\s*login|invalid (user|credentials|password)|incorrect (user|password)/i.test(document.body.innerText || '')
+    ).catch(() => false);
+    if (loginFailed) return { ok: false, error: 'LOGIN_FAILED', message: 'Credentials rejected by the login page' };
+    await page.goto(reportUrl, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+    await sleep(2000);
+    hasLoginForm = await detectLoginForm();
+    if (hasLoginForm) return { ok: false, error: 'LOGIN_FAILED', message: 'Still on login page after submitting credentials' };
+  } else if (hasLoginForm) {
+    return { ok: false, error: 'AUTH_REQUIRED', message: 'Login form present but no credentials provided' };
+  }
+  await tryWidenViewport();
+  // If no login form: existing session is active, proceed.
+
+
+═══════════════════════════════════════════════════════
+WAITING FOR REPORT TO RENDER (mandatory pattern)
+═══════════════════════════════════════════════════════
+Never use fixed sleeps to wait for report content. The report shows a "Loading Data..."
+modal (with a Cancel button) whenever a filter is applied, the page is reloaded, or
+cascaded filters refresh. You MUST always wait for that overlay to disappear before
+reading any KPI value or applying the next filter — otherwise you will scrape stale
+numbers from the previous filter state.
+
+  // Returns when the "Loading Data..." overlay (and any MicroStrategy WaitBox) is gone
+  // and has stayed gone for ~800ms (to absorb cascaded refreshes that fire in bursts).
+  const waitForLoadingToFinish = async (maxMs = 45000) => {
+    const start = Date.now();
+    await sleep(400); // give the spinner a chance to appear after a click
+    const isLoading = () => page.evaluate(() => {
+      const bodyText = document.body ? document.body.innerText : '';
+      if (/Loading\\s*Data/i.test(bodyText)) {
+        for (const el of Array.from(document.querySelectorAll('*'))) {
+          let direct = '';
+          for (const n of el.childNodes) if (n.nodeType === Node.TEXT_NODE) direct += n.textContent;
+          if (!/Loading\\s*Data/i.test(direct)) continue;
+          const r = el.getBoundingClientRect();
+          const st = window.getComputedStyle(el);
+          if (r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none')
+            return true;
+        }
+      }
+      const spin = document.querySelector(
+        '.mstrmojo-WaitBox, .mstrmojo-Wait, .mstrWaitBox, [class*="WaitBox" i], [class*="loading" i][class*="overlay" i]'
+      );
+      if (spin) {
+        const r = spin.getBoundingClientRect();
+        const st = window.getComputedStyle(spin);
+        if (r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none')
+          return true;
+      }
+      return false;
+    }).catch(() => false);
+    while (Date.now() - start < maxMs) {
+      const loading = await isLoading();
+      if (!loading) {
+        await sleep(800);
+        if (!(await isLoading())) return;
+      }
+      await sleep(400);
+    }
+  };
+
+  const waitForDashboard = async (maxMs = 20000) => {
+    await waitForLoadingToFinish(maxMs);
+    const start = Date.now();
+    while (Date.now() - start < maxMs) {
+      const found = await page.evaluate(() => {
+        function getDirectText(el) {
+          let text = '';
+          for (const node of el.childNodes)
+            if (node.nodeType === Node.TEXT_NODE) text += node.textContent;
+          return text.trim();
+        }
+        return Array.from(document.querySelectorAll('*'))
+          .some(el => /YOUR_STABLE_LABEL/i.test(getDirectText(el)));
+      }).catch(() => false);
+      if (found) break;
+      await sleep(500);
+    }
+    // Final guard — a cascaded refresh can re-trigger the spinner.
+    await waitForLoadingToFinish(maxMs);
+  };
+Replace YOUR_STABLE_LABEL with a label that exists on the TARGET tab AFTER NAV_STEPS
+(e.g. the first KPI on that screen, or the grid/chart title). Do NOT use "NBRx Total"
+if that tile only exists on Overview and you are going to Performance / Geography / Activity.
+Call waitForDashboard AFTER tab navigation, never before. Before nav, only
+waitForLoadingToFinish (and/or wait until the filter bar / Area / footer tabs are visible).
+
+═══════════════════════════════════════════════════════
+FILTER APPLICATION (MicroStrategy classic + new Library / Athena UI)
+═══════════════════════════════════════════════════════
+BI report filters come in THREE flavours and your selectByLabel MUST try
+each in order, because the new MicroStrategy Library ("Athena") UI does
+NOT use .mstrmojo-DocSelector widgets at all — it renders custom
+React/Angular dropdowns. If you only look for .mstrmojo-DocSelector you
+will fail on the new UI with "No selector found near: <Label>".
+
+Try, in order, for each filter label:
+  1) A native <select> visually near the label (dispatch input+change)
+  2) The legacy .mstrmojo-DocSelector widget (classic MicroStrategy)
+  3) Click the visible "current value" element directly under/right of
+     the label to open a custom dropdown, then click the option in the
+     newly-visible list/menu/listbox.
+
+You MUST also force-close any stray open dropdown between filters (dispatch
+Escape + click a neutral corner) — the new UI's overlays don't self-dismiss
+and will cover the next filter control.
+
+STEP 1 — Extract code from filter value (e.g. "AB34 - St. Louis" → "AB34"):
+  const extractCode = val => (val || '').trim().split(/\\s+/)[0].trim();
+
+STEP 2 — closeAnyOpenDropdown helper (call before each selectByLabel and
+after every successful pick):
+
+  const closeAnyOpenDropdown = async () => {
+    await page.evaluate(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+      document.dispatchEvent(new KeyboardEvent('keyup',   { key: 'Escape', code: 'Escape', bubbles: true }));
+      const x = 5, y = Math.max(5, window.innerHeight - 5);
+      const opts = { bubbles: true, clientX: x, clientY: y };
+      document.body.dispatchEvent(new MouseEvent('mousedown', opts));
+      document.body.dispatchEvent(new MouseEvent('mouseup',   opts));
+      document.body.dispatchEvent(new MouseEvent('click',     opts));
+    }).catch(() => {});
+    await sleep(300);
+  };
+
+STEP 3 — selectByLabel with 3-strategy fallback (COPY THIS EXACTLY, do not
+strip the native-<select> or click-current-value branches — the new UI
+depends on them):
+
+  const selectByLabel = async (labelText, optionText) => {
+    await closeAnyOpenDropdown();
+    const result = await page.evaluate((label, opt) => {
+      function getDirectText(el) {
+        let t = '';
+        for (const n of el.childNodes) if (n.nodeType === Node.TEXT_NODE) t += n.textContent;
+        return t.trim();
+      }
+      const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+      const extractCode = v => norm(v).split(/\\s+/)[0].trim();
+      const optCode = extractCode(opt);
+      const normOpt = norm(opt);
+      const isVisible = el => {
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) return false;
+        const st = getComputedStyle(el);
+        return st.visibility !== 'hidden' && st.display !== 'none';
+      };
+      // find label (smallest visible exact match)
+      let labelEl = null, labelArea = Infinity;
+      for (const el of Array.from(document.querySelectorAll('*'))) {
+        if (!isVisible(el)) continue;
+        if (norm(getDirectText(el)) !== norm(label)) continue;
+        const r = el.getBoundingClientRect();
+        const area = r.width * r.height;
+        if (area < labelArea) { labelEl = el; labelArea = area; }
+      }
+      if (!labelEl) return { error: 'Label not found: ' + label };
+      const lr = labelEl.getBoundingClientRect();
+
+      // 1) native <select> near the label
+      let bestSelect = null, bestDist = Infinity;
+      for (const s of Array.from(document.querySelectorAll('select'))) {
+        if (!isVisible(s)) continue;
+        const r = s.getBoundingClientRect();
+        const dist = Math.abs(r.top - lr.top) + Math.abs(r.left - lr.left);
+        if (dist < 200 && dist < bestDist) { bestSelect = s; bestDist = dist; }
+      }
+      if (bestSelect) {
+        const options = Array.from(bestSelect.options);
+        let m = options.find(o => extractCode(o.textContent) === optCode)
+             || options.find(o => norm(o.textContent) === normOpt)
+             || options.find(o => norm(o.textContent).startsWith(normOpt) || normOpt.startsWith(norm(o.textContent)));
+        if (m) {
+          bestSelect.value = m.value;
+          bestSelect.dispatchEvent(new Event('input',  { bubbles: true }));
+          bestSelect.dispatchEvent(new Event('change', { bubbles: true }));
+          return { clicked: true, via: 'native-select', option: m.textContent.trim() };
+        }
+      }
+
+      // 2) legacy .mstrmojo-DocSelector widget
+      const legacy = Array.from(document.querySelectorAll('.mstrmojo-DocSelector'));
+      if (legacy.length) {
+        const withCode = [], withoutCode = [];
+        for (const sel of legacy) {
+          const r = sel.getBoundingClientRect();
+          if (Math.abs(r.top - lr.top) > 40) continue;
+          if (r.left < lr.left - 10) continue;
+          const dist = Math.abs(r.left - lr.left);
+          let hasCode = false;
+          for (const c of Array.from(sel.querySelectorAll('*')))
+            if (extractCode(getDirectText(c)) === optCode) { hasCode = true; break; }
+          (hasCode ? withCode : withoutCode).push({ sel, dist });
+        }
+        withCode.sort((a, b) => a.dist - b.dist);
+        withoutCode.sort((a, b) => a.dist - b.dist);
+        const best = withCode[0]?.sel || withoutCode[0]?.sel;
+        if (best) {
+          for (const c of Array.from(best.querySelectorAll('*'))) {
+            const d = getDirectText(c);
+            if (!d || d.length < 2) continue;
+            if (extractCode(d) === optCode) { c.click(); return { clicked: true, via: 'legacy-selector', option: d }; }
+          }
+        }
+      }
+
+      // 3) click the visible "current value" element under/right of the label
+      let valueEl = null, valueDist = Infinity;
+      for (const el of Array.from(document.querySelectorAll('*'))) {
+        if (!isVisible(el)) continue;
+        const d = getDirectText(el);
+        if (!d || norm(d) === norm(label)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.top < lr.top - 2) continue;
+        if (r.top - lr.top > 60) continue;
+        const dx = Math.abs(r.left - lr.left);
+        if (dx > 250) continue;
+        const dist = (r.top - lr.top) + dx;
+        if (dist < valueDist) { valueDist = dist; valueEl = el; }
+      }
+      if (valueEl) { valueEl.click(); return { opened: true, via: 'click-current-value', clickedText: getDirectText(valueEl) }; }
+
+      // debug snapshot
+      const nearby = [];
+      for (const el of Array.from(document.querySelectorAll('*'))) {
+        if (!isVisible(el)) continue;
+        const r = el.getBoundingClientRect();
+        if (Math.abs(r.top - lr.top) > 80 || Math.abs(r.left - lr.left) > 300) continue;
+        const t = getDirectText(el);
+        if (!t) continue;
+        nearby.push({ tag: el.tagName, cls: (el.className || '').toString().substring(0, 60), text: t.substring(0, 40) });
+        if (nearby.length >= 8) break;
+      }
+      return { error: 'No selector or clickable value found near: ' + label, nearby };
+    }, labelText, optionText).catch(() => ({ error: 'evaluate failed for ' + labelText }));
+
+    if (result.clicked) {
+      await closeAnyOpenDropdown();
+      await waitForLoadingToFinish();
+      await waitForDashboard();
+      return { ok: true, ...result };
+    }
+
+    if (result.opened) {
+      // A custom dropdown/menu should now be visible — pick the option.
+      await sleep(400);
+      const picked = await page.evaluate((opt) => {
+        const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+        const optCode = norm(opt).split(/\\s+/)[0];
+        const normOpt = norm(opt);
+        const isVisible = el => {
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) return false;
+          const st = getComputedStyle(el);
+          return st.visibility !== 'hidden' && st.display !== 'none';
+        };
+        const cands = Array.from(document.querySelectorAll(
+          'li, [role="option"], [role="menuitem"], [role="listbox"] *, ul *, div, span, td'
+        ));
+        let exact = null, codeMatch = null, contains = null;
+        for (const el of cands) {
+          if (!isVisible(el)) continue;
+          const t = norm(el.innerText || el.textContent || '');
+          if (!t || t.length > 60) continue;
+          if (t === normOpt && !exact) exact = el;
+          else if (t.split(/\\s+/)[0] === optCode && !codeMatch) codeMatch = el;
+          else if (t.includes(normOpt) && !contains) contains = el;
+        }
+        const best = exact || codeMatch || contains;
+        if (best) { best.click(); return { clicked: true, text: (best.innerText || best.textContent || '').trim().substring(0, 60) }; }
+        return null;
+      }, optionText).catch(() => null);
+      if (picked && picked.clicked) {
+        await closeAnyOpenDropdown();
+        await waitForLoadingToFinish();
+        await waitForDashboard();
+        return { ok: true, via: 'opened-then-picked', ...picked };
+      }
+      return { ok: false, error: 'Opened dropdown for ' + labelText + ' but option not found: ' + optionText, clickedTo: result.clickedText };
+    }
+
+    return { ok: false, ...result };
+  };
+
+STEP 4 — Apply filters FULLY DYNAMICALLY. The generated code MUST iterate over
+Object.keys(filters) at runtime and call selectByLabel(key, filters[key]) for
+each one. You are STRICTLY FORBIDDEN from writing per-label if-blocks like
+\`if (filters['Area']) { ... } if (filters['Time Bucket']) { ... }\`. Hardcoding
+any specific label name (Area, Region, Territory, Time Bucket, Specialty,
+Territory Type, etc.) in an if-condition or as a string literal lookup against
+\`filters\` is a critical bug — when the user later adds a new filter to the
+combination, that filter must be applied automatically without regenerating
+the script's filter section.
+
+selectByLabel already waits for the dashboard to finish reloading after each
+pick, which covers cascading dependencies (Region options depend on chosen
+Area, etc.). Do NOT re-implement waitForSelectorContent — it assumes the
+legacy widget and breaks on the new UI.
+
+Use EXACTLY this pattern (do not specialize, do not unroll, do not add named
+checks). The only hardcoded list allowed is the geo cascade order, used purely
+to decide ordering — every key in \`filters\` (geo or not) is still applied via
+the same generic loop:
+
+  const GEO_ORDER = ['Team', 'Brand', 'Area', 'Region', 'Territory', 'Time Bucket'];
+  const allKeys = Object.keys(filters);
+  const geoKeys = GEO_ORDER.filter(k => allKeys.includes(k));
+  const otherKeys = allKeys.filter(k => !GEO_ORDER.includes(k));
+  const verification = await applyFiltersVerified(filters, GEO_ORDER);
+  if (!verification.ok) return { ok: false, error: verification.error, requested_filters: filters, filter_verification: verification, filters_applied: verification.final_state || null };
+  // Extract only after final observed verification; persist verification.final_state.
+
+
+═══════════════════════════════════════════════════════
+IN-REPORT NAVIGATION (tabs / screens / sub-tabs / radios)
+═══════════════════════════════════════════════════════
+The scenario title/description may instruct the script to navigate WITHIN the
+report after it loads — e.g. "go to Performance screen, then Performance Trend
+tab, then select Monthly in Overall Performance". You MUST parse these steps
+from the natural-language description and execute them, IN ORDER, AFTER auth
++ initial dashboard load, BEFORE applying filters / extracting KPIs.
+
+Recognise navigation cues such as:
+  • "go to <X> screen / page / view / section"
+  • "open <X> tab / sub-tab"
+  • "click on <X>"
+  • "select <X>" (radio buttons, toggle pills like Weekly / Monthly / Quarterly)
+  • "switch to <X>"
+  • bottom-nav items shown as icon+label (Overview, Performance, HCP Customer, …)
+
+Use these generic helpers — do NOT hardcode any specific tab name in an
+if-block; drive the click sequence purely from the parsed step list.
+
+  // Click any visible element matching \`text\`. Search order: exact direct
+  // text → aria-label/title/alt/data-tooltip → contains-match on innerText
+  // (smallest clickable element wins). Searches the top document AND every
+  // same-origin iframe (MicroStrategy often renders into nested frames).
+  // Prefers smallest bounding rect so we pick the actual tab/label cell.
+  // Falls back to input[type=radio] + adjacent <label> for radio pills.
+  //
+  // If \`openers\` is provided (e.g. ['Menu', 'Navigation']), and the target
+  // is not found, the helper clicks each opener once (to expand a hamburger
+  // / nav drawer) and retries. The generated script SHOULD pass common
+  // openers like ['Menu','Navigation','More','☰'] so icon-only nav buttons
+  // are tried automatically when a tab name is missing on the visible page.
+  const clickByText = async (text, { scope, openers } = {}) => {
+    const tryClick = () => page.evaluate((label, scopeSel) => {
+      function getDirectText(el) {
+        let t = '';
+        for (const n of el.childNodes) if (n.nodeType === Node.TEXT_NODE) t += n.textContent;
+        return t.trim();
+      }
+      const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+      const target = norm(label);
+      const isVisible = el => {
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) return false;
+        const st = el.ownerDocument.defaultView.getComputedStyle(el);
+        return st.visibility !== 'hidden' && st.display !== 'none';
+      };
+      const roots = [];
+      const pushRoot = (root) => {
+        if (!root) return;
+        if (scopeSel) { const s = root.querySelector(scopeSel); if (s) roots.push(s); }
+        else roots.push(root);
+      };
+      pushRoot(document);
+      for (const f of Array.from(document.querySelectorAll('iframe, frame'))) {
+        try { pushRoot(f.contentDocument); } catch (_) { /* cross-origin */ }
+      }
+      const exact = [], attr = [], contains = [];
+      for (const root of roots) {
+        for (const el of Array.from(root.querySelectorAll('*'))) {
+          if (!isVisible(el)) continue;
+          const direct = getDirectText(el);
+          if (direct && norm(direct) === target) {
+            const r = el.getBoundingClientRect();
+            exact.push({ el, area: r.width * r.height });
+            continue;
+          }
+          const al = el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('alt') || el.getAttribute('data-tooltip'));
+          if (al && norm(al) === target) {
+            const r = el.getBoundingClientRect();
+            attr.push({ el, area: r.width * r.height });
+          }
+        }
+        for (const el of Array.from(root.querySelectorAll('a, button, li, div, span, td, [role="tab"], [role="menuitem"], [role="button"]'))) {
+          if (!isVisible(el)) continue;
+          const it = norm(el.innerText || el.textContent || '');
+          if (!it || !it.includes(target)) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width * r.height > 200000) continue;
+          contains.push({ el, area: r.width * r.height, len: it.length });
+        }
+      }
+      exact.sort((a, b) => a.area - b.area);
+      attr.sort((a, b) => a.area - b.area);
+      contains.sort((a, b) => (a.len - b.len) || (a.area - b.area));
+      const best = exact[0] || attr[0] || contains[0];
+      if (best) {
+        const el = best.el;
+        const forId = el.getAttribute && el.getAttribute('for');
+        if (forId) {
+          const inp = el.ownerDocument.getElementById(forId);
+          if (inp) { inp.click(); return { clicked: true, via: 'label-for', text: label }; }
+        }
+        const innerRadio = el.querySelector && el.querySelector('input[type="radio"], input[type="checkbox"]');
+        if (innerRadio) { innerRadio.click(); return { clicked: true, via: 'inner-radio', text: label }; }
+        el.click();
+        return { clicked: true, via: exact[0] ? 'text' : attr[0] ? 'attr' : 'contains', text: label };
+      }
+      for (const inp of Array.from(document.querySelectorAll('input[type="radio"], input[type="checkbox"]'))) {
+        const id = inp.id;
+        if (id) {
+          const lab = document.querySelector('label[for="' + id + '"]');
+          if (lab && norm(lab.innerText || '') === target) { inp.click(); return { clicked: true, via: 'radio-label', text: label }; }
+        }
+        const parent = inp.parentElement;
+        if (parent && norm(parent.innerText || '') === target) { inp.click(); return { clicked: true, via: 'radio-parent', text: label }; }
+      }
+      return { error: 'navigation target not found: ' + label };
+    }, text, scope || null).catch(() => ({ error: 'evaluate failed: ' + text }));
+
+    let res = await tryClick();
+    if (res && res.error && Array.isArray(openers) && openers.length) {
+      for (const op of openers) {
+        const opened = await page.evaluate((opLabel) => {
+          const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+          const target = norm(opLabel);
+          for (const el of Array.from(document.querySelectorAll('*'))) {
+            const r = el.getBoundingClientRect();
+            if (r.width === 0 || r.height === 0) continue;
+            const al = el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('alt'));
+            const t = norm(el.innerText || '');
+            if ((al && norm(al) === target) || (t && t === target)) { el.click(); return true; }
+          }
+          return false;
+        }, op).catch(() => false);
+        if (opened) {
+          await sleep(600);
+          res = await tryClick();
+          if (res && !res.error) break;
+        }
+      }
+    }
+    await waitForLoadingToFinish();
+    return res;
+  };
+
+  // Apply the parsed navigation steps in order. Stop on the first failure
+  // and record it in the result so the run shows what step broke. Always
+  // pass common menu/drawer openers so icon-only nav (hamburger, ☰, "More")
+  // is tried automatically when a tab name is not visible on the page.
+  const NAV_STEPS = [ /* e.g. 'Performance', 'Performance Trend', 'Monthly' */ ];
+  const NAV_OPENERS = ['Menu', 'Navigation', 'More', 'Open menu', 'Main menu', '☰'];
+  const navDebug = [];
+  for (const step of NAV_STEPS) {
+    const r = await clickByText(step, { openers: NAV_OPENERS });
+    navDebug.push({ step, ...r });
+    if (r && r.error) break;
+  }
+  await waitForDashboard();
+
+The generated script MUST include a NAV_STEPS array built from the
+description (in order) and execute the loop above immediately AFTER
+waitForLoadingToFinish (page load / dossier chrome), BEFORE waitForDashboard
+(target-tab KPI/grid/chart labels) and BEFORE the filter-combinations loop.
+Do not wait for expected columns or KPI labels until the required tab is open.
+Include \`navigation\` (= navDebug) in the returned result object alongside the KPI
+values so the run can show which tab clicks succeeded.
+
+═══════════════════════════════════════════════════════
+KPI EXTRACTION
+═══════════════════════════════════════════════════════
+KPI tiles render the headline value in a LARGE font and the "vs. Previous"
+delta in a much smaller font directly beneath it. Both numbers sit under the
+same label and are vertically close, so a pure distance-based score will
+incorrectly pick the smaller delta (e.g. NBRx Total returning "3" instead of
+"36.0"). The extractor MUST prefer the visually largest numeric element under
+the label, scoped tightly to the label's tile.
+
+Rules:
+  1. Find ALL visible elements whose direct text is an EXACT match
+     (case-insensitive, whitespace-collapsed) for the label. Sort by smallest
+     bounding rect (most specific element first) so you anchor to the actual
+     label cell, not a parent wrapper.
+  2. For each label anchor (in order), search for numeric candidates. Return
+     the first anchor that yields at least one candidate — this makes the
+     extractor robust when the DOM has duplicate label nodes.
+  3. Consider ANY element whose direct text is a pure number (optional $,
+     commas, decimals, %). Restrict to leaf-like elements (no element children
+     with text) so you don't double-count container nodes.
+  4. Keep only candidates whose horizontal center is within
+     max(80, label.width/2 + 40) of the label center AND whose top is at or
+     below the label and within 120px (NOT 250px). The tighter vertical window
+     is critical: it prevents values from unrelated sections that happen to
+     sit below the label (e.g. "NBRx New Writers = 5" ~200px below "NBRx Total")
+     from being mistakenly returned.
+  5. Among surviving candidates, pick the one with the LARGEST computed
+     font-size. The headline KPI is always the biggest number in the tile.
+     Tie-break by smallest |Δcenter-x|, then smallest Δy.
+
+  const extractKPI = async (labelText) => {
+    return await page.evaluate((label) => {
+      function getDirectText(el) {
+        let text = '';
+        for (const node of el.childNodes)
+          if (node.nodeType === Node.TEXT_NODE) text += node.textContent;
+        return text.trim();
+      }
+      function hasElementChildren(el) {
+        for (const node of el.childNodes)
+          if (node.nodeType === Node.ELEMENT_NODE) return true;
+        return false;
+      }
+      const norm = s => s.replace(/\\s+/g, ' ').trim().toLowerCase();
+      const target = norm(label);
+      // Step 1: collect ALL exact-match label elements, smallest area first
+      const labelMatches = [];
+      for (const el of Array.from(document.querySelectorAll('*'))) {
+        const direct = getDirectText(el);
+        if (!direct || norm(direct) !== target) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) continue;
+        labelMatches.push({ el, r, area: r.width * r.height });
+      }
+      if (!labelMatches.length) return { error: 'Label not found: ' + label };
+      labelMatches.sort((a, b) => a.area - b.area);
+      const numRe = /^\\s*[$]?\\s*-?[\\d,]+(\\.[\\d]+)?\\s*%?\\s*$/;
+      // Step 2: try each label anchor until one yields a numeric candidate
+      for (const { r: lr } of labelMatches) {
+        const labelCx = lr.left + lr.width / 2;
+        const maxDx = Math.max(80, lr.width / 2 + 40);
+        const candidates = [];
+        for (const el of Array.from(document.querySelectorAll('*'))) {
+          if (hasElementChildren(el)) continue;
+          const direct = getDirectText(el);
+          if (!numRe.test(direct)) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) continue;
+          if (r.top < lr.top + lr.height - 2) continue;
+          if (r.top > lr.top + 120) continue;   // tight window — excludes unrelated sections
+          const cx = r.left + r.width / 2;
+          if (Math.abs(cx - labelCx) > maxDx) continue;
+          const fs = parseFloat(getComputedStyle(el).fontSize) || 0;
+          candidates.push({ text: direct.trim(), fs, dx: Math.abs(cx - labelCx), dy: r.top - lr.top });
+        }
+        if (!candidates.length) continue; // try next label anchor
+        // Largest font = headline KPI value; tie-break by proximity
+        candidates.sort((a, b) => (b.fs - a.fs) || (a.dx - b.dx) || (a.dy - b.dy));
+        return { value: candidates[0].text };
+      }
+      return { error: 'No value found near label: ' + label };
+    }, labelText).catch(() => ({ error: 'evaluate failed' }));
+  };
+
+
+
+═══════════════════════════════════════════════════════
+RESULT KEY NAMING (mandatory — do NOT use "KPI_value")
+═══════════════════════════════════════════════════════
+You MUST return each KPI under a key that matches its EXACT label as given
+in the KPI config (e.g. "NBRx Total", "TRx Total"). Do NOT use a generic
+"KPI_value" key, do NOT invent abbreviations, do NOT change case, and do
+NOT drop spaces or symbols. If multiple KPI labels are listed in the
+config, scrape ALL of them and emit one key per label.
+
+Per filter combination, the value MUST be an object of the form:
+  {
+    "<Exact KPI Label 1>": <number|null>,
+    "<Exact KPI Label 2>": <number|null>,
+    ...,
+    "filters_applied": { ...debug map from selectByLabel... }
+  }
+
+═══════════════════════════════════════════════════════
+FILTER COMBINATIONS LOOP (mandatory structure)
+═══════════════════════════════════════════════════════
+  // Hard-code the exact KPI labels from the provided KPI config — verbatim.
+  const KPI_LABELS = [ /* e.g. "NBRx Total", "TRx Total" */ ];
+  const toNum = v => (v == null ? null : parseFloat(String(v).replace(/[^0-9.\\-]/g, '')));
+
+  const filterCombinations = (typeof __filterCombinations !== 'undefined' && Array.isArray(__filterCombinations) && __filterCombinations.length > 0)
+    ? __filterCombinations : [];
+  // NAV_STEPS already ran above. waitForDashboard (target labels) is AFTER nav.
+  if (filterCombinations.length === 0) {
+    await waitForDashboard();
+    const out = {};
+    for (const k of KPI_LABELS) {
+      const raw = await extractKPI(k);
+      out[k] = toNum(raw && raw.value);
+    }
+    return out;
+  }
+  const results = {};
+  for (let i = 0; i < filterCombinations.length; i++) {
+    const { label = String(i), filters = {} } = filterCombinations[i];
+    if (i > 0) {
+      await page.goto(reportUrl, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+      await waitForLoadingToFinish();
+      for (const step of NAV_STEPS) {
+        await clickByText(step, { openers: NAV_OPENERS });
+      }
+      await waitForDashboard();
+    }
+    const debug = {};
+    // apply filters using cascade pattern above (writes into debug)
+    const row = { filters_applied: debug };
+    for (const k of KPI_LABELS) {
+      const raw = await extractKPI(k);
+      row[k] = toNum(raw && raw.value);
+    }
+    results[label] = row;
+  }
+  return results;
+
+
+
+═══════════════════════════════════════════════════════
+OUTPUT FORMAT
+═══════════════════════════════════════════════════════
+Reply ONLY with valid JSON (no markdown, no backticks):
+{
+  "playwright_code": "<complete JS script as a single string>"
+}

@@ -1,0 +1,59 @@
+[
+  {
+    "type": "start",
+    "messageId": "msg_tool"
+  },
+  {
+    "type": "start-step"
+  },
+  {
+    "type": "tool-input-start",
+    "toolCallId": "call_propose_1",
+    "toolName": "proposeScript",
+    "title": "Script correction"
+  },
+  {
+    "type": "tool-input-available",
+    "toolCallId": "call_propose_1",
+    "toolName": "proposeScript",
+    "input": {
+      "edits": [
+        {
+          "original": "a",
+          "replacement": "b"
+        }
+      ],
+      "explanation": "Fix picker"
+    },
+    "title": "Script correction"
+  },
+  {
+    "type": "tool-output-available",
+    "toolCallId": "call_propose_1",
+    "output": {
+      "code": "export default async ({ page }) => {};",
+      "baseCode": "OLD",
+      "explanation": "Fix picker"
+    }
+  },
+  {
+    "type": "text-start",
+    "id": "msg_tool-text"
+  },
+  {
+    "type": "text-delta",
+    "id": "msg_tool-text",
+    "delta": "Proposed a script correction."
+  },
+  {
+    "type": "text-end",
+    "id": "msg_tool-text"
+  },
+  {
+    "type": "finish-step"
+  },
+  {
+    "type": "finish",
+    "finishReason": "stop"
+  }
+]

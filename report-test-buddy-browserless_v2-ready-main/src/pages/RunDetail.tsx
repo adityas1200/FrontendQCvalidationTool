@@ -17,6 +17,7 @@ import { Button } from "@/components/ui/button";
 import { XCircle, Trash2 } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
 import { fetchRunAssertionSpecs, fetchRunTestResults } from "@/lib/runTestResults";
+import { fetchCanonicalScriptApi } from "@/api/scenarios";
 import { effectiveRunBounds } from "@/lib/runTiming";
 
 function formatRunDuration(startedAt?: string | null, finishedAt?: string | null) {

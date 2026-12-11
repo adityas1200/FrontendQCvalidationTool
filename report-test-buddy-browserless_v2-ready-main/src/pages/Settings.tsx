@@ -13,6 +13,33 @@ import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { Copy, Pencil, Trash2 } from "lucide-react";
 import { invokeFunction } from "@/lib/functions";
+import { isRtbAuth } from "@/lib/authMode";
+import { createWorkstream, fetchScreensTree } from "@/api/screens";
+import {
+  createApiToken,
+  createBrowserRuntime,
+  createCredential,
+  createGlobalSchedule,
+  createLlmProvider,
+  createWarehouse,
+  deleteApiToken,
+  deleteCredential,
+  deleteWarehouse,
+  listAgentModels,
+  listApiTokens,
+  listBrowserRuntimes,
+  listCredentials,
+  listGlobalSchedules,
+  listLlmProviders,
+  listWarehouses,
+  patchCredential,
+  patchWarehouse,
+  previewDeleteApiToken,
+  previewDeleteCredential,
+  previewDeleteWarehouse,
+  testWarehouseConnectivityApi,
+  upsertAgentModel,
+} from "@/api/settings";
 import {
   resolveSfAuthMethod,
   snowflakePayload,
@@ -23,16 +50,19 @@ import {
 
 const LLM_KINDS = ["ai_gateway", "openai", "anthropic", "google", "azure_openai", "bedrock", "custom_wrapper"];
 const WH_KINDS = ["snowflake", "redshift", "databricks", "bigquery", "postgres", "rest", "mock"];
-const AGENTS = ["scrape", "scenarios", "scripts", "warehouse", "orchestrate", "analyze", "heal"];
-
+const AGENTS_ALL = ["scrape", "scenarios", "scripts", "warehouse", "orchestrate", "analyze", "heal"];
+/** rtb hides heal/analyze (FEATURE_REMOVAL_PLAN); DB rows kept. */
+const AGENTS_RTB = ["scrape", "scenarios", "scripts", "warehouse", "orchestrate"];
 export default function Settings() {
   const [params, setParams] = useSearchParams();
+  const rtb = isRtbAuth();
   const tab = params.get("tab") || "llm";
+  const safeTab = rtb && tab === "api" ? "llm" : tab;
   return (
     <AppLayout>
       <div className="p-8 space-y-4">
         <h1 className="text-2xl font-semibold">Settings</h1>
-        <Tabs value={tab} onValueChange={(v) => { const next = new URLSearchParams(params); next.set("tab", v); setParams(next, { replace: true }); }}>
+        <Tabs value={safeTab} onValueChange={(v) => { const next = new URLSearchParams(params); next.set("tab", v); setParams(next, { replace: true }); }}>
           <TabsList>
             <TabsTrigger value="llm">LLM Providers</TabsTrigger>
             <TabsTrigger value="agents">Agent Models</TabsTrigger>
@@ -41,7 +71,7 @@ export default function Settings() {
             <TabsTrigger value="browser">Browser Runtime</TabsTrigger>
             
             <TabsTrigger value="schedule">Schedules</TabsTrigger>
-            <TabsTrigger value="api">External Triggers</TabsTrigger>
+            {!rtb && <TabsTrigger value="api">External Triggers</TabsTrigger>}
             <TabsTrigger value="org">Reports</TabsTrigger>
           </TabsList>
           <TabsContent value="llm"><LlmTab /></TabsContent>
@@ -51,7 +81,7 @@ export default function Settings() {
           <TabsContent value="browser"><BrowserTab /></TabsContent>
           
           <TabsContent value="schedule"><SchedulesTab /></TabsContent>
-          <TabsContent value="api"><ApiTab /></TabsContent>
+          {!rtb && <TabsContent value="api"><ApiTab /></TabsContent>}
           <TabsContent value="org"><OrgTab /></TabsContent>
         </Tabs>
       </div>
@@ -61,7 +91,14 @@ export default function Settings() {
 
 function LlmTab() {
   const qc = useQueryClient();
-  const { data } = useQuery({ queryKey: ["llm"], queryFn: async () => (await supabase.from("llm_providers").select("*")).data ?? [] });
+  const rtb = isRtbAuth();
+  const { data } = useQuery({
+    queryKey: ["llm", rtb],
+    queryFn: async () => {
+      if (rtb) return listLlmProviders();
+      return (await supabase.from("llm_providers").select("*")).data ?? [];
+    },
+  });
   const [name, setName] = useState("");
   const [kind, setKind] = useState("openai");
   const [base, setBase] = useState("");
@@ -74,11 +111,22 @@ function LlmTab() {
     if (!name) return toast.error("Name required");
     let extra: any = {};
     try { extra = { headers: JSON.parse(headers || "{}") }; } catch { return toast.error("Headers must be JSON"); }
-    const { error } = await supabase.from("llm_providers").insert({
-      name, kind, base_url: base || null, model_default: model || null,
-      api_key_secret_ref: key || null, wrapper_payload_template: tpl || null, extra,
-    });
-    if (error) return toast.error(error.message);
+    if (rtb) {
+      try {
+        await createLlmProvider({
+          name, kind, base_url: base || null, model_default: model || null,
+          api_key_secret_ref: key || null, wrapper_payload_template: tpl || null, extra,
+        });
+      } catch (e: any) {
+        return toast.error(e?.code || e?.message || "Save failed");
+      }
+    } else {
+      const { error } = await supabase.from("llm_providers").insert({
+        name, kind, base_url: base || null, model_default: model || null,
+        api_key_secret_ref: key || null, wrapper_payload_template: tpl || null, extra,
+      });
+      if (error) return toast.error(error.message);
+    }
     setName(""); setBase(""); setModel(""); setKey(""); setHeaders("{}"); setTpl("");
     toast.success("Saved. Add the API key as a secret named above to use it.");
     qc.invalidateQueries({ queryKey: ["llm"] });
@@ -107,10 +155,12 @@ function LlmTab() {
         </CardContent>
       </Card>
       <div className="space-y-2">
-        {(data || []).map((p) => (
+        {(data || []).map((p: any) => (
           <div key={p.id} className="border border-border rounded p-3 text-sm flex justify-between">
             <div><span className="font-medium">{p.name}</span> <span className="text-muted-foreground mono text-xs ml-2">{p.kind} · {p.model_default}</span></div>
-            <span className="text-xs text-muted-foreground mono">{p.api_key_secret_ref || "—"}</span>
+            <span className="text-xs text-muted-foreground mono">
+              {rtb ? (p.has_api_key_secret ? "api key set" : "—") : (p.api_key_secret_ref || "—")}
+            </span>
           </div>
         ))}
       </div>
@@ -120,18 +170,40 @@ function LlmTab() {
 
 function AgentsTab() {
   const qc = useQueryClient();
-  const { data: configs } = useQuery({ queryKey: ["agent-cfg"], queryFn: async () => (await supabase.from("agent_model_config").select("*")).data ?? [] });
-  const { data: providers } = useQuery({ queryKey: ["llm"], queryFn: async () => (await supabase.from("llm_providers").select("*")).data ?? [] });
+  const rtb = isRtbAuth();
+  const { data: configs } = useQuery({
+    queryKey: ["agent-cfg", rtb],
+    queryFn: async () => {
+      if (rtb) return listAgentModels();
+      return (await supabase.from("agent_model_config").select("*")).data ?? [];
+    },
+  });
+  const { data: providers } = useQuery({
+    queryKey: ["llm", rtb],
+    queryFn: async () => {
+      if (rtb) return listLlmProviders();
+      return (await supabase.from("llm_providers").select("*")).data ?? [];
+    },
+  });
   const upsert = async (agent_key: string, patch: any) => {
-    const existing = configs?.find((c) => c.agent_key === agent_key);
-    if (existing) await supabase.from("agent_model_config").update(patch).eq("id", existing.id);
-    else await supabase.from("agent_model_config").insert({ agent_key, ...patch });
+    if (rtb) {
+      try {
+        await upsertAgentModel({ agent_key, ...patch });
+      } catch (e: any) {
+        return toast.error(e?.code || e?.message || "Save failed");
+      }
+    } else {
+      const existing = configs?.find((c: any) => c.agent_key === agent_key);
+      if (existing) await supabase.from("agent_model_config").update(patch).eq("id", existing.id);
+      else await supabase.from("agent_model_config").insert({ agent_key, ...patch });
+    }
     qc.invalidateQueries({ queryKey: ["agent-cfg"] });
   };
+  const agents = rtb ? AGENTS_RTB : AGENTS_ALL;
   return (
     <div className="space-y-2 mt-4">
-      {AGENTS.map((a) => {
-        const cfg = configs?.find((c) => c.agent_key === a);
+      {agents.map((a) => {
+        const cfg = configs?.find((c: any) => c.agent_key === a);
         return (
           <Card key={a}>
             <CardContent className="pt-4 space-y-2">
@@ -139,7 +211,7 @@ function AgentsTab() {
                 <div className="font-medium mono text-sm">{a}</div>
                 <Select defaultValue={cfg?.llm_provider_id || ""} onValueChange={(v) => upsert(a, { llm_provider_id: v, model: cfg?.model || "" })}>
                   <SelectTrigger><SelectValue placeholder="Provider" /></SelectTrigger>
-                  <SelectContent>{(providers || []).map((p) => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}</SelectContent>
+                  <SelectContent>{(providers || []).map((p: any) => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}</SelectContent>
                 </Select>
                 <Input placeholder="Model id" defaultValue={cfg?.model || ""} onBlur={(e) => upsert(a, { model: e.target.value })} />
               </div>
@@ -159,7 +231,14 @@ function AgentsTab() {
 
 function WarehouseTab() {
   const qc = useQueryClient();
-  const { data } = useQuery({ queryKey: ["wh"], queryFn: async () => (await supabase.from("warehouse_connectors").select("*")).data ?? [] });
+  const rtb = isRtbAuth();
+  const { data } = useQuery({
+    queryKey: ["wh", rtb],
+    queryFn: async () => {
+      if (rtb) return listWarehouses();
+      return (await supabase.from("warehouse_connectors").select("*")).data ?? [];
+    },
+  });
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [kind, setKind] = useState("snowflake");
@@ -177,6 +256,9 @@ function WarehouseTab() {
   const [privateKeyPath, setPrivateKeyPath] = useState("");
   const [privateKeyPem, setPrivateKeyPem] = useState("");
   const [privateKeyPassphrase, setPrivateKeyPassphrase] = useState("");
+  const [hasPass, setHasPass] = useState(false);
+  const [hasTok, setHasTok] = useState(false);
+  const [hasPem, setHasPem] = useState(false);
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -192,6 +274,7 @@ function WarehouseTab() {
     setName(""); setAccount(""); setHost(""); setDb(""); setSchema(""); setWarehouse("");
     setRole(""); setUser(""); setPass(""); setToken(""); setIdpUrl("");
     setPrivateKeyPath(""); setPrivateKeyPem(""); setPrivateKeyPassphrase(""); setSfAuthMethod("password");
+    setHasPass(false); setHasTok(false); setHasPem(false);
   };
 
   const validateForm = () => {
@@ -203,7 +286,7 @@ function WarehouseTab() {
       toast.error("Username is required for SSO and key-pair auth");
       return false;
     }
-    if (sfAuthMethod === "keypair" && !privateKeyPath.trim() && !privateKeyPem.trim()) {
+    if (sfAuthMethod === "keypair" && !privateKeyPath.trim() && !privateKeyPem.trim() && !(rtb && editingId && hasPem)) {
       toast.error("Paste the private key PEM or a key path for key-pair auth");
       return false;
     }
@@ -226,14 +309,26 @@ function WarehouseTab() {
     setWarehouse(w.warehouse || "");
     setRole(w.role || "");
     setUser(w.username || "");
-    setPass(w.password_secret_ref || "");
-    setToken(w.token_secret_ref || "");
     setSfAuthMethod(method);
     const authenticator = typeof extra.authenticator === "string" ? extra.authenticator : "";
     setIdpUrl(authenticator.toLowerCase().startsWith("http") ? authenticator : "");
-    setPrivateKeyPath(typeof extra.private_key_path === "string" ? extra.private_key_path : "");
-    setPrivateKeyPem(typeof extra.private_key_pem === "string" ? extra.private_key_pem : "");
-    setPrivateKeyPassphrase(typeof extra.private_key_passphrase === "string" ? extra.private_key_passphrase : "");
+    if (rtb) {
+      // A11: never preload password / PEM / passphrase / token into inputs.
+      setPass("");
+      setToken("");
+      setPrivateKeyPath(typeof extra.private_key_path === "string" ? extra.private_key_path : "");
+      setPrivateKeyPem("");
+      setPrivateKeyPassphrase("");
+      setHasPass(!!w.has_password_secret);
+      setHasTok(!!w.has_token_secret);
+      setHasPem(!!(w.has_private_key_pem || w.has_private_key_passphrase));
+    } else {
+      setPass(w.password_secret_ref || "");
+      setToken(w.token_secret_ref || "");
+      setPrivateKeyPath(typeof extra.private_key_path === "string" ? extra.private_key_path : "");
+      setPrivateKeyPem(typeof extra.private_key_pem === "string" ? extra.private_key_pem : "");
+      setPrivateKeyPassphrase(typeof extra.private_key_passphrase === "string" ? extra.private_key_passphrase : "");
+    }
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
@@ -242,7 +337,39 @@ function WarehouseTab() {
     setSaving(true);
     try {
       const payload = snowflakePayload(formFields(), sfAuthMethod, idpUrl);
-      if (editingId) {
+      if (rtb) {
+        try {
+          if (editingId) {
+            const patch: Record<string, unknown> = {
+              name: payload.name,
+              kind: payload.kind,
+              account: payload.account,
+              host: payload.host,
+              database: payload.database,
+              schema: payload.schema,
+              warehouse: payload.warehouse,
+              role: payload.role,
+              username: payload.username,
+              auth_method: payload.auth_method,
+            };
+            // Write-only secrets: only send when user typed a new value.
+            if (pass.trim()) patch.password_secret_ref = pass.trim();
+            if (token.trim()) patch.token_secret_ref = token.trim();
+            const extra: Record<string, string> = { ...(payload.extra as any) };
+            if (!privateKeyPem.trim()) delete extra.private_key_pem;
+            if (!privateKeyPassphrase.trim()) delete extra.private_key_passphrase;
+            if (!privateKeyPath.trim()) delete extra.private_key_path;
+            patch.extra = extra;
+            await patchWarehouse(editingId, patch);
+            toast.success("Warehouse updated");
+          } else {
+            await createWarehouse(payload as any);
+            toast.success("Warehouse saved");
+          }
+        } catch (e: any) {
+          return toast.error(e?.code || e?.message || "Save failed");
+        }
+      } else if (editingId) {
         const { error } = await supabase.from("warehouse_connectors").update(payload).eq("id", editingId);
         if (error) return toast.error(error.message);
         toast.success("Warehouse updated");
@@ -261,18 +388,54 @@ function WarehouseTab() {
   const testConnection = async () => {
     if (!account && !host) return toast.error("Account is required");
     if (!warehouse || !role) return toast.error("Warehouse and role are required");
-    if (sfAuthMethod === "password" && (!user || !pass)) return toast.error("Username and password required for password auth");
+    if (sfAuthMethod === "password" && (!user || !pass) && !(rtb && editingId && hasPass)) {
+      return toast.error("Username and password required for password auth");
+    }
     if (sfAuthMethod === "sso" && !user.trim()) return toast.error("Username is required for SSO (Snowflake error 251005)");
-    if (sfAuthMethod === "token" && !token) return toast.error("OAuth token secret name required");
+    if (sfAuthMethod === "token" && !token && !(rtb && editingId && hasTok)) {
+      return toast.error("OAuth token secret name required");
+    }
     if (sfAuthMethod === "keypair") {
       if (!user.trim()) return toast.error("Username is required for key-pair auth");
-      if (!privateKeyPath.trim() && !privateKeyPem.trim()) {
+      if (!privateKeyPath.trim() && !privateKeyPem.trim() && !(rtb && editingId && hasPem)) {
         return toast.error("Paste the private key PEM or a key path for key-pair auth");
       }
     }
     setTesting(true);
     try {
       const payload = snowflakePayload(formFields(), sfAuthMethod, idpUrl);
+      if (rtb) {
+        // Server rejects private_key_path — only send PEM (+ passphrase) for keypair.
+        const connector: Record<string, unknown> = { ...payload };
+        if (sfAuthMethod === "keypair") {
+          const extra = { ...(payload.extra as Record<string, string>) };
+          delete extra.private_key_path;
+          if (!privateKeyPem.trim()) delete extra.private_key_pem;
+          if (!privateKeyPassphrase.trim()) delete extra.private_key_passphrase;
+          connector.extra = extra;
+        }
+        // Prefer saved-id test when editing and secrets were left blank (write-only form).
+        try {
+          const result =
+            editingId && !pass.trim() && !token.trim() && !privateKeyPem.trim()
+              ? await testWarehouseConnectivityApi({ connector_id: editingId })
+              : await testWarehouseConnectivityApi({ connector });
+          if (result?.ok) {
+            toast.success(
+              result.message ||
+                `Connected (${result.auth_mode})${result.version ? ` · ${result.version}` : ""}`,
+            );
+          } else {
+            toast.error(result?.error || "Connection failed", {
+              description: Array.isArray(result?.hints) ? result.hints.join(" ") : undefined,
+              duration: 12000,
+            });
+          }
+        } catch (e: any) {
+          toast.error(e?.code || e?.message || "Connection failed");
+        }
+        return;
+      }
       const { data: result, error } = await testWarehouseConnectivity(payload);
       if (error) return toast.error(error.message);
       if (result?.ok) {
@@ -291,6 +454,25 @@ function WarehouseTab() {
   const testSaved = async (w: any) => {
     setTesting(true);
     try {
+      if (rtb) {
+        try {
+          const result = await testWarehouseConnectivityApi({ connector_id: w.id });
+          if (result?.ok) {
+            toast.success(
+              result.message ||
+                `Connected (${result.auth_mode})${result.version ? ` · ${result.version}` : ""}`,
+            );
+          } else {
+            toast.error(result?.error || "Connection failed", {
+              description: Array.isArray(result?.hints) ? result.hints.join(" ") : undefined,
+              duration: 12000,
+            });
+          }
+        } catch (e: any) {
+          toast.error(e?.code || e?.message || "Connection failed");
+        }
+        return;
+      }
       const { data: result, error } = await invokeFunction("test-warehouse-connectivity", { connector_id: w.id });
       if (error) return toast.error(error.message);
       if (result?.ok) {
@@ -351,7 +533,12 @@ function WarehouseTab() {
             onChange={(e) => setUser(e.target.value)}
           />
           {sfAuthMethod === "password" && (
-            <Input placeholder="Password (or secret name)" type="password" value={pass} onChange={(e) => setPass(e.target.value)} />
+            <Input
+              placeholder={rtb && editingId && hasPass ? "Leave blank to keep existing password" : "Password (or secret name)"}
+              type="password"
+              value={pass}
+              onChange={(e) => setPass(e.target.value)}
+            />
           )}
           {sfAuthMethod === "sso" && (
             <Input placeholder="IdP URL (optional — leave blank for default SSO)" value={idpUrl} onChange={(e) => setIdpUrl(e.target.value)} className="col-span-2" />
@@ -359,6 +546,9 @@ function WarehouseTab() {
           {sfAuthMethod === "keypair" && (
             <div className="col-span-2 space-y-2 rounded-md border border-border p-3">
               <div className="text-xs font-medium">Key pair credentials</div>
+              {rtb && editingId && hasPem && (
+                <div className="text-xs text-muted-foreground">PEM is set — leave blank to keep; paste a new value to replace.</div>
+              )}
               <div className="space-y-1">
                 <Label className="text-xs text-muted-foreground">Private key path (this VDI only)</Label>
                 <Input
@@ -379,7 +569,7 @@ function WarehouseTab() {
               <div className="space-y-1">
                 <Label className="text-xs text-muted-foreground">Private key passphrase</Label>
                 <Input
-                  placeholder="Required if the .p8 is encrypted"
+                  placeholder={rtb && editingId && hasPem ? "Leave blank to keep existing passphrase" : "Required if the .p8 is encrypted"}
                   type="password"
                   value={privateKeyPassphrase}
                   onChange={(e) => setPrivateKeyPassphrase(e.target.value)}
@@ -388,7 +578,12 @@ function WarehouseTab() {
             </div>
           )}
           {sfAuthMethod === "token" && (
-            <Input placeholder="OAuth token secret name (e.g. SNOWFLAKE_OAUTH_TOKEN)" value={token} onChange={(e) => setToken(e.target.value)} className="col-span-2" />
+            <Input
+              placeholder={rtb && editingId && hasTok ? "Leave blank to keep existing token" : "OAuth token secret name (e.g. SNOWFLAKE_OAUTH_TOKEN)"}
+              value={token}
+              onChange={(e) => setToken(e.target.value)}
+              className="col-span-2"
+            />
           )}
           {sfAuthMethod === "sso" && (
             <p className="col-span-2 text-xs text-muted-foreground">
@@ -420,7 +615,7 @@ function WarehouseTab() {
         </CardContent>
       </Card>
       <div className="space-y-2">
-        {(data || []).map((w) => (
+        {(data || []).map((w: any) => (
           <div
             key={w.id}
             className={`border rounded p-3 text-sm flex justify-between items-center gap-2 ${
@@ -431,6 +626,7 @@ function WarehouseTab() {
               <span className="font-medium">{w.name}</span>
               <span className="mono text-xs text-muted-foreground ml-2">
                 {w.kind} · {authLabel(w)} · {w.account || w.host} · {w.database}/{w.schema}
+                {rtb ? ` · ${w.has_password_secret || w.has_token_secret || w.has_private_key_pem ? "secret set" : "no secret"}` : ""}
               </span>
             </div>
             <div className="flex gap-2 shrink-0">
@@ -445,9 +641,30 @@ function WarehouseTab() {
                 variant="destructive"
                 disabled={testing || saving}
                 onClick={async () => {
-                  if (!confirm(`Delete warehouse "${w.name}"? This cannot be undone.`)) return;
-                  const { error } = await supabase.from("warehouse_connectors").delete().eq("id", w.id);
-                  if (error) return toast.error(error.message);
+                  if (rtb) {
+                    try {
+                      const prev = await previewDeleteWarehouse(w.id);
+                      const counts = Object.entries(prev.counts || {})
+                        .map(([k, v]) => `${k}=${v}`)
+                        .join(", ");
+                      const warn =
+                        prev.warning ||
+                        "Screens will lose their warehouse; warehouse-backed runs will fail until re-bound.";
+                      if (
+                        !confirm(
+                          `Delete warehouse "${w.name}"?\nON DELETE ${prev.on_delete}.\nAffected: ${counts || "none"}.\n${warn}`,
+                        )
+                      )
+                        return;
+                      await deleteWarehouse(w.id);
+                    } catch (e: any) {
+                      return toast.error(e?.code || e?.message || "Delete failed");
+                    }
+                  } else {
+                    if (!confirm(`Delete warehouse "${w.name}"? This cannot be undone.`)) return;
+                    const { error } = await supabase.from("warehouse_connectors").delete().eq("id", w.id);
+                    if (error) return toast.error(error.message);
+                  }
                   if (editingId === w.id) resetForm();
                   toast.success("Warehouse deleted");
                   qc.invalidateQueries({ queryKey: ["wh"] });
@@ -465,7 +682,14 @@ function WarehouseTab() {
 
 function CredsTab() {
   const qc = useQueryClient();
-  const { data } = useQuery({ queryKey: ["creds"], queryFn: async () => (await supabase.from("credential_profiles").select("*")).data ?? [] });
+  const rtb = isRtbAuth();
+  const { data } = useQuery({
+    queryKey: ["creds", rtb],
+    queryFn: async () => {
+      if (rtb) return listCredentials();
+      return (await supabase.from("credential_profiles").select("*")).data ?? [];
+    },
+  });
   const [params] = useSearchParams();
   const initialUrl = params.get("loginUrl") || "";
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -473,6 +697,7 @@ function CredsTab() {
   const [url, setUrl] = useState(initialUrl);
   const [user, setUser] = useState("");
   const [pw, setPw] = useState("");
+  const [hasPw, setHasPw] = useState(false);
   useEffect(() => { if (initialUrl && !editingId) setUrl(initialUrl); }, [initialUrl, editingId]);
 
   const resetForm = () => {
@@ -481,37 +706,89 @@ function CredsTab() {
     setUrl(initialUrl);
     setUser("");
     setPw("");
+    setHasPw(false);
   };
 
-  const startEdit = (c: { id: string; name: string; login_url: string | null; username: string | null; password_secret_ref: string | null }) => {
+  const startEdit = (c: any) => {
     setEditingId(c.id);
     setName(c.name || "");
     setUrl(c.login_url || "");
     setUser(c.username || "");
-    setPw(c.password_secret_ref || "");
+    if (rtb) {
+      setPw("");
+      setHasPw(!!c.has_password_secret);
+    } else {
+      setPw(c.password_secret_ref || "");
+    }
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
   const save = async () => {
     if (!name.trim()) return toast.error("Profile name required");
-    const payload = { name: name.trim(), login_url: url, username: user, password_secret_ref: pw || null };
-    if (editingId) {
-      const { error } = await supabase.from("credential_profiles").update(payload).eq("id", editingId);
-      if (error) return toast.error(error.message);
-      toast.success("Credential updated");
+    if (rtb) {
+      try {
+        if (editingId) {
+          const patch: Record<string, unknown> = {
+            name: name.trim(),
+            login_url: url,
+            username: user,
+          };
+          if (pw.trim()) patch.password_secret_ref = pw.trim();
+          await patchCredential(editingId, patch);
+          toast.success("Credential updated");
+        } else {
+          await createCredential({
+            name: name.trim(),
+            login_url: url,
+            username: user,
+            password_secret_ref: pw || null,
+          });
+          toast.success("Saved");
+        }
+      } catch (e: any) {
+        return toast.error(e?.code || e?.message || "Save failed");
+      }
     } else {
-      const { error } = await supabase.from("credential_profiles").insert(payload);
-      if (error) return toast.error(error.message);
-      toast.success("Saved");
+      const payload = { name: name.trim(), login_url: url, username: user, password_secret_ref: pw || null };
+      if (editingId) {
+        const { error } = await supabase.from("credential_profiles").update(payload).eq("id", editingId);
+        if (error) return toast.error(error.message);
+        toast.success("Credential updated");
+      } else {
+        const { error } = await supabase.from("credential_profiles").insert(payload);
+        if (error) return toast.error(error.message);
+        toast.success("Saved");
+      }
     }
     resetForm();
     qc.invalidateQueries({ queryKey: ["creds"] });
   };
 
   const remove = async (c: { id: string; name: string }) => {
-    if (!confirm(`Delete credential "${c.name}"? This cannot be undone.`)) return;
-    const { error } = await supabase.from("credential_profiles").delete().eq("id", c.id);
-    if (error) return toast.error(error.message);
+    if (rtb) {
+      try {
+        const prev = await previewDeleteCredential(c.id);
+        const counts = Object.entries(prev.counts || {})
+          .map(([k, v]) => `${k}=${v}`)
+          .join(", ");
+        const warn =
+          prev.warning ||
+          "Screens and scripts will lose their credential; their runs will fail until re-bound.";
+        if (
+          !confirm(
+            `Delete credential "${c.name}"?\nON DELETE ${prev.on_delete}.\nAffected: ${counts || "none"}.\n${warn}`,
+          )
+        )
+          return;
+        await deleteCredential(c.id);
+      } catch (e: any) {
+        return toast.error(e?.code || e?.message || "Delete failed");
+      }
+    } else {
+      if (!confirm(`Delete credential "${c.name}"? This cannot be undone.`)) return;
+      const { error } = await supabase.from("credential_profiles").delete().eq("id", c.id);
+      if (error) return toast.error(error.message);
+    }
     if (editingId === c.id) resetForm();
     toast.success("Credential deleted");
     qc.invalidateQueries({ queryKey: ["creds"] });
@@ -527,7 +804,12 @@ function CredsTab() {
           <Input placeholder="Profile name" value={name} onChange={(e) => setName(e.target.value)} />
           <Input placeholder="Login URL" value={url} onChange={(e) => setUrl(e.target.value)} />
           <Input placeholder="Username" value={user} onChange={(e) => setUser(e.target.value)} />
-          <Input placeholder="Password secret name" value={pw} onChange={(e) => setPw(e.target.value)} />
+          <Input
+            placeholder={rtb && editingId && hasPw ? "Leave blank to keep existing password" : "Password secret name"}
+            type="password"
+            value={pw}
+            onChange={(e) => setPw(e.target.value)}
+          />
           <div className="col-span-2 flex gap-2">
             <Button onClick={save}>{editingId ? "Save changes" : "Add"}</Button>
             {editingId && (
@@ -536,7 +818,7 @@ function CredsTab() {
           </div>
         </CardContent>
       </Card>
-      {(data || []).map((c) => (
+      {(data || []).map((c: any) => (
         <div
           key={c.id}
           className={`border rounded p-3 text-sm flex justify-between items-center gap-2 ${
@@ -545,7 +827,10 @@ function CredsTab() {
         >
           <div className="min-w-0">
             {c.name}{" "}
-            <span className="mono text-xs text-muted-foreground">· {c.login_url}</span>
+            <span className="mono text-xs text-muted-foreground">
+              · {c.login_url}
+              {rtb ? ` · ${c.has_password_secret ? "password set" : "no password"}` : ""}
+            </span>
           </div>
           <div className="flex shrink-0">
             <Button size="sm" variant="ghost" onClick={() => startEdit(c)} title="Edit">
@@ -569,10 +854,25 @@ function CredsTab() {
 
 function BrowserTab() {
   const qc = useQueryClient();
-  const { data } = useQuery({ queryKey: ["br"], queryFn: async () => (await supabase.from("browser_runtime").select("*")).data ?? [] });
+  const rtb = isRtbAuth();
+  const { data } = useQuery({
+    queryKey: ["br", rtb],
+    queryFn: async () => {
+      if (rtb) return listBrowserRuntimes();
+      return (await supabase.from("browser_runtime").select("*")).data ?? [];
+    },
+  });
   const [name, setName] = useState(""); const [provider, setProvider] = useState("browserless"); const [secret, setSecret] = useState("BROWSER_WS_ENDPOINT");
   const add = async () => {
-    await supabase.from("browser_runtime").insert({ name, provider, ws_endpoint_secret_ref: secret });
+    if (rtb) {
+      try {
+        await createBrowserRuntime({ name, provider, ws_endpoint_secret_ref: secret });
+      } catch (e: any) {
+        return toast.error(e?.code || e?.message || "Save failed");
+      }
+    } else {
+      await supabase.from("browser_runtime").insert({ name, provider, ws_endpoint_secret_ref: secret });
+    }
     qc.invalidateQueries({ queryKey: ["br"] }); toast.success("Saved. Add a secret with that name to point at your CDP endpoint.");
   };
   return (
@@ -585,23 +885,57 @@ function BrowserTab() {
         <Input placeholder="WS endpoint secret name" value={secret} onChange={(e) => setSecret(e.target.value)} />
         <Button onClick={add}>Add</Button>
       </CardContent></Card>
-      {(data || []).map((b) => <div key={b.id} className="border border-border rounded p-3 text-sm">{b.name} <span className="mono text-xs text-muted-foreground">· {b.provider} · secret:{b.ws_endpoint_secret_ref}</span></div>)}
+      {(data || []).map((b: any) => (
+        <div key={b.id} className="border border-border rounded p-3 text-sm">
+          {b.name}{" "}
+          <span className="mono text-xs text-muted-foreground">
+            · {b.provider} · {rtb ? (b.has_ws_secret ? "ws secret set" : "no ws secret") : `secret:${b.ws_endpoint_secret_ref}`}
+          </span>
+        </div>
+      ))}
     </div>
   );
 }
 
 function SchedulesTab() {
   const qc = useQueryClient();
-  const { data } = useQuery({ queryKey: ["sched"], queryFn: async () => (await supabase.from("schedules").select("*")).data ?? [] });
-  const { data: workstreams } = useQuery({ queryKey: ["sched-ws"], queryFn: async () => (await supabase.from("workstreams").select("id,name")).data ?? [] });
-  const { data: reports } = useQuery({ queryKey: ["sched-reports"], queryFn: async () => (await supabase.from("reports").select("id,name")).data ?? [] });
+  const rtb = isRtbAuth();
+  const { data } = useQuery({
+    queryKey: ["sched", rtb],
+    queryFn: async () => {
+      if (rtb) return listGlobalSchedules();
+      return (await supabase.from("schedules").select("*")).data ?? [];
+    },
+  });
+  const { data: workstreams } = useQuery({
+    queryKey: ["sched-ws", rtb],
+    queryFn: async () => {
+      if (rtb) return (await fetchScreensTree({ limit: 500 })).workstreams;
+      return (await supabase.from("workstreams").select("id,name")).data ?? [];
+    },
+  });
+  const { data: reports } = useQuery({
+    queryKey: ["sched-reports", rtb],
+    queryFn: async () => {
+      if (rtb) return (await fetchScreensTree({ limit: 500 })).screens.map((s) => ({ id: s.id, name: s.name }));
+      return (await supabase.from("reports").select("id,name")).data ?? [];
+    },
+  });
   const [scope, setScope] = useState<"workstream" | "report">("report");
   const [scopeId, setScopeId] = useState("");
   const [cron, setCron] = useState("0 7 * * 1-5");
   const targets = scope === "workstream" ? workstreams : reports;
   const add = async () => {
     if (!scopeId) return toast.error("Pick a target");
-    await supabase.from("schedules").insert({ scope_type: scope, scope_id: scopeId, cron, enabled: true });
+    if (rtb) {
+      try {
+        await createGlobalSchedule({ scope_type: scope, scope_id: scopeId, cron, enabled: true });
+      } catch (e: any) {
+        return toast.error(e?.code || e?.message || "Save failed");
+      }
+    } else {
+      await supabase.from("schedules").insert({ scope_type: scope, scope_id: scopeId, cron, enabled: true });
+    }
     qc.invalidateQueries({ queryKey: ["sched"] }); toast.success("Schedule saved");
   };
   return (
@@ -621,7 +955,7 @@ function SchedulesTab() {
         <Input placeholder="Cron (e.g. 0 7 * * 1-5)" value={cron} onChange={(e) => setCron(e.target.value)} className="mono" />
         <Button onClick={add}>Add schedule</Button>
       </CardContent></Card>
-      {(data || []).map((s) => <div key={s.id} className="border border-border rounded p-3 text-sm flex justify-between">
+      {(data || []).map((s: any) => <div key={s.id} className="border border-border rounded p-3 text-sm flex justify-between">
         <span>{s.scope_type} <span className="mono text-xs text-muted-foreground">{s.scope_id?.slice(0, 8)}</span></span>
         <span className="mono text-xs">{s.cron}</span>
       </div>)}
@@ -631,9 +965,28 @@ function SchedulesTab() {
 
 function ApiTab() {
   const qc = useQueryClient();
-  const { data } = useQuery({ queryKey: ["api-tokens"], queryFn: async () => (await supabase.from("api_tokens").select("*")).data ?? [] });
-  const { data: workstreams } = useQuery({ queryKey: ["api-ws"], queryFn: async () => (await supabase.from("workstreams").select("id,name")).data ?? [] });
-  const { data: reports } = useQuery({ queryKey: ["api-reports"], queryFn: async () => (await supabase.from("reports").select("id,name")).data ?? [] });
+  const rtb = isRtbAuth();
+  const { data } = useQuery({
+    queryKey: ["api-tokens", rtb],
+    queryFn: async () => {
+      if (rtb) return listApiTokens();
+      return (await supabase.from("api_tokens").select("*")).data ?? [];
+    },
+  });
+  const { data: workstreams } = useQuery({
+    queryKey: ["api-ws", rtb],
+    queryFn: async () => {
+      if (rtb) return (await fetchScreensTree({ limit: 500 })).workstreams;
+      return (await supabase.from("workstreams").select("id,name")).data ?? [];
+    },
+  });
+  const { data: reports } = useQuery({
+    queryKey: ["api-reports", rtb],
+    queryFn: async () => {
+      if (rtb) return (await fetchScreensTree({ limit: 500 })).screens.map((s) => ({ id: s.id, name: s.name }));
+      return (await supabase.from("reports").select("id,name")).data ?? [];
+    },
+  });
   const [name, setName] = useState("");
   const [scope, setScope] = useState<"workstream" | "report">("report");
   const [scopeId, setScopeId] = useState("");
@@ -641,6 +994,22 @@ function ApiTab() {
   const targets = scope === "workstream" ? workstreams : reports;
 
   const add = async () => {
+    if (!name.trim()) return toast.error("Token name required");
+    if (rtb) {
+      try {
+        const created = await createApiToken({
+          name: name.trim(),
+          scope_type: scope,
+          scope_id: scopeId || null,
+        });
+        setLatest(created.token || null);
+        setName("");
+        qc.invalidateQueries({ queryKey: ["api-tokens"] });
+      } catch (e: any) {
+        return toast.error(e?.code || e?.message || "Generate failed");
+      }
+      return;
+    }
     const token = crypto.randomUUID().replace(/-/g, "") + crypto.randomUUID().replace(/-/g, "");
     const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
     const hash = Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -683,21 +1052,68 @@ function ApiTab() {
           <div className="mono text-xs break-all mt-1">{latest}</div>
         </div>
       )}
-      {(data || []).map((t: any) => <div key={t.id} className="border border-border rounded p-3 text-sm flex justify-between"><span>{t.name} <span className="mono text-xs text-muted-foreground ml-2">{t.scopes?.scope_type} · {(t.scopes?.scope_id || "").toString().slice(0,8)}</span></span><span className="mono text-xs text-muted-foreground">last used: {t.last_used_at || "never"}</span></div>)}
+      {(data || []).map((t: any) => (
+        <div key={t.id} className="border border-border rounded p-3 text-sm flex justify-between items-center gap-2">
+          <span>{t.name} <span className="mono text-xs text-muted-foreground ml-2">{t.scopes?.scope_type} · {(t.scopes?.scope_id || "").toString().slice(0,8)}</span></span>
+          <div className="flex items-center gap-2">
+            <span className="mono text-xs text-muted-foreground">last used: {t.last_used_at || "never"}</span>
+            {rtb && (
+              <Button
+                size="sm"
+                variant="ghost"
+                className="text-destructive hover:text-destructive"
+                onClick={async () => {
+                  try {
+                    const prev = await previewDeleteApiToken(t.id);
+                    if (!confirm(`Revoke token "${t.name}"? No FK rows (on_delete=${prev.on_delete}).`)) return;
+                    await deleteApiToken(t.id);
+                    toast.success("Token revoked");
+                    qc.invalidateQueries({ queryKey: ["api-tokens"] });
+                  } catch (e: any) {
+                    toast.error(e?.code || e?.message || "Revoke failed");
+                  }
+                }}
+              >
+                <Trash2 className="h-3 w-3" />
+              </Button>
+            )}
+          </div>
+        </div>
+      ))}
     </div>
   );
 }
 
 function OrgTab() {
   const qc = useQueryClient();
-  const { data: ws } = useQuery({ queryKey: ["ws"], queryFn: async () => (await supabase.from("workstreams").select("*")).data ?? [] });
+  const rtb = isRtbAuth();
+  const { data: ws } = useQuery({
+    queryKey: ["ws", rtb],
+    queryFn: async () => {
+      if (rtb) return (await fetchScreensTree({ limit: 500 })).workstreams;
+      return (await supabase.from("workstreams").select("*")).data ?? [];
+    },
+  });
   const [w, setW] = useState("");
-  const addW = async () => { if (!w) return; await supabase.from("workstreams").insert({ name: w }); setW(""); qc.invalidateQueries({ queryKey: ["ws"] }); };
+  const addW = async () => {
+    if (!w) return;
+    if (rtb) {
+      try {
+        await createWorkstream({ name: w });
+      } catch (e: any) {
+        return toast.error(e?.code || e?.message || "Save failed");
+      }
+    } else {
+      await supabase.from("workstreams").insert({ name: w });
+    }
+    setW("");
+    qc.invalidateQueries({ queryKey: ["ws"] });
+  };
   return (
     <div className="mt-4">
       <Card><CardHeader><CardTitle>Reports</CardTitle></CardHeader><CardContent className="space-y-2">
         <div className="flex gap-2"><Input value={w} onChange={(e) => setW(e.target.value)} placeholder="Name" /><Button onClick={addW}>Add</Button></div>
-        {(ws || []).map((x) => <div key={x.id} className="text-sm border border-border rounded px-2 py-1.5">{x.name}</div>)}
+        {(ws || []).map((x: any) => <div key={x.id} className="text-sm border border-border rounded px-2 py-1.5">{x.name}</div>)}
       </CardContent></Card>
     </div>
   );

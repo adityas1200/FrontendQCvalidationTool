@@ -3,11 +3,16 @@ from __future__ import annotations
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import APIRouter, Body, Depends, Query, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from rtb_backend.auth.audit import write_admin_audit
+from rtb_backend.auth.client_ip import client_ip
 from rtb_backend.auth.deps import SettingsDep, get_db, require_admin, require_user
+from rtb_backend.errors import ApiError
+from rtb_backend.jobs.schemas import JobCreateResponse
+from rtb_backend.jobs.scenarios_gen import allow_scenarios_gen, enqueue_generate_scenarios
 from rtb_backend.screens import service, writes
 from rtb_backend.screens.schemas import (
     FilterMatrixPut,
@@ -60,6 +65,42 @@ def screen_detail(
     sess: Annotated[dict[str, Any], Depends(require_user)],
 ) -> dict[str, Any]:
     return service.build_detail(db, report_id, is_admin=_is_admin(sess))
+
+
+@router.post(
+    "/api/v1/reports/{report_id}/generate-scenarios",
+    response_model=JobCreateResponse,
+)
+def post_generate_scenarios(
+    report_id: UUID,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    settings: SettingsDep,
+    sess: Annotated[dict[str, Any], Depends(require_user)],
+    body: Annotated[dict[str, Any] | None, Body()] = None,
+) -> JobCreateResponse:
+    """Enqueue #6 generate-scenarios job. FE Generate scenarios ungated; Run suite stays gated."""
+    uid = sess["user_id"]
+    if not allow_scenarios_gen(f"scenarios:{uid}"):
+        raise ApiError(429, "rate_limited")
+    payload = body or {}
+    context = payload.get("context") if isinstance(payload.get("context"), str) else ""
+    job_id = enqueue_generate_scenarios(
+        db,
+        report_id=report_id,
+        created_by=uid,
+        context=context,
+    )
+    write_admin_audit(
+        db,
+        actor_user_id=uid,
+        action="generate_scenarios_enqueued",
+        target_type="report",
+        target_id=str(report_id),
+        ip=client_ip(request, settings),
+        meta={"job_id": str(job_id)},
+    )
+    return JobCreateResponse(job_id=job_id)
 
 
 @router.get("/api/v1/screens/{report_id}/scenarios")

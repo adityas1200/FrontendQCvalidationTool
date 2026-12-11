@@ -41,9 +41,14 @@ describe("strict combination evidence", () => {
   });
 });
 describe("execution status precedence and partial values", () => {
-  it.each(["auth_failure", "partial_extraction", "browserless_timeout", "cancelled", "pending"])("matching Revenue cannot erase %s", status => {
+  it.each(["auth_failure", "partial_extraction", "browserless_timeout", "cancelled"])("matching Revenue cannot erase %s", status => {
     const result = deriveStoredResultRows({ actual: { values: { Revenue: 100 } }, expected: { values: { Revenue: 100 } }, fallbackStatus: status });
     expect(result.status).not.toBe("pass");
+    expect(result.rows[0].a).toBe(100);
+  });
+  it("stale pending fallback yields to a completed KPI comparison", () => {
+    const result = deriveStoredResultRows({ actual: { values: { Revenue: 100 } }, expected: { values: { Revenue: 100 } }, fallbackStatus: "pending" });
+    expect(result.status).toBe("pass");
     expect(result.rows[0].a).toBe(100);
   });
   it("navigation error with empty values cannot pass", () => {

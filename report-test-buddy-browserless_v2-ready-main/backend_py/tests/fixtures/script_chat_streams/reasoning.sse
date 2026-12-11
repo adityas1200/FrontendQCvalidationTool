@@ -1,0 +1,22 @@
+data: {"type":"start"}
+
+data: {"type":"start-step"}
+
+data: {"type":"reasoning-start","id":"msg_reason-reason"}
+
+data: {"type":"reasoning-delta","id":"msg_reason-reason","delta":"Checking selectByLabel…"}
+
+data: {"type":"reasoning-end","id":"msg_reason-reason"}
+
+data: {"type":"text-start","id":"msg_reason-text"}
+
+data: {"type":"text-delta","id":"msg_reason-text","delta":"Here is the fix."}
+
+data: {"type":"text-end","id":"msg_reason-text"}
+
+data: {"type":"finish-step"}
+
+data: {"type":"finish"}
+
+data: [DONE]
+

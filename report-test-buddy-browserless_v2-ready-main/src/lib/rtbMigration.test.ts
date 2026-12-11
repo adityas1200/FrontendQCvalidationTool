@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { isRtbMigratedPath, rtbPlaceholderTitle, RTB_NAV_ITEMS } from "./rtbMigration";
 
 describe("rtbMigration", () => {
-  it("marks dashboard, screens, sql-templates, scenarios list, runs, profile, users as migrated", () => {
+  it("marks dashboard, screens, sql-templates, scenarios list, runs, profile, users, settings as migrated", () => {
     const migrated = RTB_NAV_ITEMS.filter((i) => i.migrated).map((i) => i.to);
     expect(migrated).toEqual([
       "/",
@@ -12,6 +12,7 @@ describe("rtbMigration", () => {
       "/sql-templates",
       "/profile",
       "/admin/users",
+      "/settings",
     ]);
   });
 
@@ -26,7 +27,9 @@ describe("rtbMigration", () => {
     expect(isRtbMigratedPath("/runs/abc")).toBe(true);
     expect(isRtbMigratedPath("/profile")).toBe(true);
     expect(isRtbMigratedPath("/admin/users")).toBe(true);
-    expect(isRtbMigratedPath("/scenarios/uuid-here")).toBe(false);
+    expect(isRtbMigratedPath("/settings")).toBe(true);
+    expect(isRtbMigratedPath("/settings?tab=llm")).toBe(true);
+    expect(isRtbMigratedPath("/scenarios/uuid-here")).toBe(true);
   });
 
   it("rtbPlaceholderTitle", () => {

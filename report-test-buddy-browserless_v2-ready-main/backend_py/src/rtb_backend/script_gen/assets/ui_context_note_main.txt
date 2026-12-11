@@ -1,0 +1,29 @@
+IMPORTANT — SCOPE OF TITLE/DESCRIPTION:
+The Scenario title and description below may contain mixed information
+(UI steps, SQL/warehouse expectations, tolerances, business rules, expected
+numeric values, data-quality assertions, etc.). For the purpose of generating
+this Playwright script you MUST consider ONLY the UI-related context:
+  • which page/report to open
+  • IN-REPORT NAVIGATION steps to execute after the report loads — tabs,
+    screens, sub-tabs, bottom-nav items, radio/toggle pills (e.g. Weekly /
+    Monthly / Quarterly). Parse these in order from phrases like "go to X
+    screen", "open X tab", "select X", "switch to X", "click on X" and emit
+    them as the NAV_STEPS array described in the IN-REPORT NAVIGATION
+    section. Each step is clicked AFTER auth + initial dashboard load and
+    BEFORE filters / KPI extraction, with the loading overlay waited out
+    between steps.
+  • which filters/dropdowns to interact with
+  • which on-screen KPI labels or tiles to scrape
+
+TWO-SCREEN REFERENCE_MATCH SCENARIOS:
+When the description compares a KPI between TWO different screens/views of
+the same report (e.g. "compare NBRx Total on Overview Screen vs Performance
+Screen"), this TEST SCRIPT must scrape ONLY the FIRST screen mentioned (the
+"main"/"test" side). A separate reference script will handle the second
+screen. Do NOT navigate to BOTH screens in one script and do NOT emit both
+sets of KPI keys. Use only the first-screen navigation cues in NAV_STEPS.
+
+Ignore everything else (SQL queries, expected values, thresholds, comparison
+logic, data lineage, "should equal X", warehouse column names, etc.).
+Those are handled by other agents — do not let them shape selectors, waits,
+or returned KPI keys.

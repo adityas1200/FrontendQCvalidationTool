@@ -1,0 +1,40 @@
+[
+  {
+    "type": "start"
+  },
+  {
+    "type": "start-step"
+  },
+  {
+    "type": "reasoning-start",
+    "id": "msg_reason-reason"
+  },
+  {
+    "type": "reasoning-delta",
+    "id": "msg_reason-reason",
+    "delta": "Checking selectByLabel…"
+  },
+  {
+    "type": "reasoning-end",
+    "id": "msg_reason-reason"
+  },
+  {
+    "type": "text-start",
+    "id": "msg_reason-text"
+  },
+  {
+    "type": "text-delta",
+    "id": "msg_reason-text",
+    "delta": "Here is the fix."
+  },
+  {
+    "type": "text-end",
+    "id": "msg_reason-text"
+  },
+  {
+    "type": "finish-step"
+  },
+  {
+    "type": "finish"
+  }
+]

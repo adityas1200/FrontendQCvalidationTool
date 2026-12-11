@@ -8,6 +8,7 @@
 // stubs and are documented in /infra/README.md.
 
 import { supabase } from "@/integrations/supabase/client";
+import { isRtbAuth } from "@/lib/authMode";
 import { invokeFunction } from "@/lib/functions";
 
 export interface DbAdapter {
@@ -22,14 +23,24 @@ export interface StorageAdapter {
 }
 
 class SupabaseDb implements DbAdapter {
-  from(table: string) { return supabase.from(table as any); }
-  invoke(name: string, body: any) { return invokeFunction(name, body); }
+  from(table: string) {
+    if (isRtbAuth()) throw new Error("platform.db.from is not available in rtb");
+    return supabase.from(table as any);
+  }
+  invoke(name: string, body: any) {
+    if (isRtbAuth()) throw new Error("platform.db.invoke is not available in rtb");
+    return invokeFunction(name, body);
+  }
 }
 class SupabaseAuth implements AuthAdapter {
-  async getSession() { return (await supabase.auth.getSession()).data.session; }
+  async getSession() {
+    if (isRtbAuth()) throw new Error("platform.auth is not available in rtb");
+    return (await supabase.auth.getSession()).data.session;
+  }
 }
 class SupabaseStorage implements StorageAdapter {
   publicUrl(bucket: string, path: string) {
+    if (isRtbAuth()) throw new Error("platform.storage is not available in rtb");
     return supabase.storage.from(bucket).getPublicUrl(path).data.publicUrl;
   }
 }

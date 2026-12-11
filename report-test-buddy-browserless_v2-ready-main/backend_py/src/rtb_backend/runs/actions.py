@@ -79,6 +79,39 @@ def delete_preview(db: Session, run_id: UUID) -> dict[str, Any]:
     }
 
 
+def _fanout_cancel_jobs(db: Session, run_id: str) -> None:
+    """Queued → cancelled; running → cancel_requested (P7 abort ≤5s)."""
+    from rtb_backend.jobs.service import request_job_cancel
+
+    jobs = db.execute(
+        text(
+            """
+            SELECT id::text AS id FROM public.worker_jobs
+            WHERE run_id = CAST(:rid AS uuid)
+              AND status IN ('queued', 'running')
+            """
+        ),
+        {"rid": run_id},
+    ).mappings().all()
+    for j in jobs:
+        request_job_cancel(db, j["id"])
+
+
+def _child_report_runs_for_parent(db: Session, parent_run_id: str) -> list[str]:
+    rows = db.execute(
+        text(
+            """
+            SELECT id::text AS id FROM public.runs
+            WHERE status = 'running'
+              AND scope_type = 'report'
+              AND summary->>'parent_run_id' = :pid
+            """
+        ),
+        {"pid": parent_run_id},
+    ).mappings().all()
+    return [r["id"] for r in rows if r["id"]]
+
+
 def cancel_run(
     db: Session,
     run_id: UUID,
@@ -86,7 +119,13 @@ def cancel_run(
     cancelled_from: str = "runs_ui",
     actor_user_id: UUID | str | None = None,
     ip: str | None = None,
+    _cascading: bool = False,
 ) -> dict[str, Any]:
+    """Cancel run + fan-out jobs. Workstream cascades to child report runs.
+
+    Deno L2966–2997: leave status=cancelled (never overwrite to completed/failed);
+    persist cancelled rows for scenarios with no results yet (run-accounting).
+    """
     src = (cancelled_from or "runs_ui").strip()[:64] or "runs_ui"
     merge = {"cancelled": True, "in_progress": False, "cancelled_from": src}
     row = db.execute(
@@ -98,7 +137,7 @@ def cancel_run(
                 summary = COALESCE(summary, '{}'::jsonb) || CAST(:sum AS jsonb)
             WHERE id = CAST(:id AS uuid)
               AND status = ANY(CAST(:statuses AS text[]))
-            RETURNING id, status, finished_at, summary
+            RETURNING id, status, finished_at, summary, scope_type
             """
         ),
         {
@@ -116,17 +155,40 @@ def cancel_run(
             raise ApiError(404, "not_found")
         raise ApiError(409, "not_running")
 
-    write_admin_audit(
-        db,
-        actor_user_id=actor_user_id,
-        action="run.cancel",
-        target_type="run",
-        target_id=run_id,
-        ip=ip,
-        meta={"run_id": str(run_id), "cancelled_from": src, "from_status": "running"},
-    )
+    rid = str(row["id"])
+    _fanout_cancel_jobs(db, rid)
+
+    # Deno persistUnexecutedScenarios on cancel (L2966–2997 / run-accounting.ts)
+    from rtb_backend.jobs.finalize import persist_cancelled_unexecuted
+
+    persist_cancelled_unexecuted(db, rid)
+
+    if str(row.get("scope_type") or "") == "workstream":
+        for child_id in _child_report_runs_for_parent(db, rid):
+            try:
+                cancel_run(
+                    db,
+                    UUID(child_id),
+                    cancelled_from=src,
+                    actor_user_id=actor_user_id,
+                    ip=ip,
+                    _cascading=True,
+                )
+            except ApiError:
+                pass
+
+    if not _cascading:
+        write_admin_audit(
+            db,
+            actor_user_id=actor_user_id,
+            action="run.cancel",
+            target_type="run",
+            target_id=run_id,
+            ip=ip,
+            meta={"run_id": rid, "cancelled_from": src, "from_status": "running"},
+        )
     return {
-        "id": str(row["id"]),
+        "id": rid,
         "status": row["status"],
         "finished_at": row["finished_at"],
         "summary": allowlist_summary(row["summary"]),

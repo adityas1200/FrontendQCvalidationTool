@@ -2,6 +2,7 @@ type ScreenshotResult = {
   has_screenshot?: boolean;
   screenshot_available?: boolean;
   screenshot_url?: string | null;
+  screenshot_status?: "available" | "screenshot_expired" | null;
 };
 
 function isUnsafeScreenshotUrl(url: string): boolean {
@@ -34,6 +35,12 @@ export function ResultScreenshotLink({
       <a href={url} target="_blank" rel="noreferrer" className={className}>
         View screenshot →
       </a>
+    );
+  }
+  // Explicit RTB/stream expiry status only — do not change Supabase-mode copy.
+  if (result.screenshot_status === "screenshot_expired") {
+    return (
+      <span className="text-muted-foreground text-xs">Screenshot expired</span>
     );
   }
   if (result.has_screenshot && !result.screenshot_available) {

@@ -160,6 +160,8 @@ Also ScriptAgentChat → `script-agent-chat` stream; canonicalScript / resultSyn
 
 ### `/settings` — `src/pages/Settings.tsx` — **L** (12th of 12 routed screens; size confirmed **L**; all admin-only tables)
 
+**Local RTB Settings done** (all 8 tabs; `rtbMigration.migrated: true`). Warehouse Test connection still Not migrated. Delete-preview counts all credential FKs (reports×2 + scripts×2) and warehouse screens. See [`SETTINGS_POC_PLAN.md`](./SETTINGS_POC_PLAN.md).
+
 | Area | tables | file:line (approx) | Edge |
 |---|---|---|---|
 | LLM | `llm_providers` | 64,77 | — |
@@ -170,7 +172,7 @@ Also ScriptAgentChat → `script-agent-chat` stream; canonicalScript / resultSyn
 | Schedules | `schedules` | 595+ | — |
 | Tokens | `api_tokens` | 634+ | — |
 
-**Python:** `/api/v1/settings/{llm,warehouse,credentials,browser,schedules,tokens}` with `require_admin`.
+**Python:** `/api/v1/settings/{llm-providers,agent-models,browser-runtimes,schedules}` (6a) + warehouse/creds/tokens (6b) with `require_admin`. Org reuses `/api/v1/workstreams`.
 
 ---
 

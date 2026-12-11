@@ -3,6 +3,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { invokeFunction } from "@/lib/functions";
 import { isRtbAuth } from "@/lib/authMode";
 import {
+  cancelRunApi,
   createScreen,
   createWorkstream,
   deleteScreenApi,
@@ -17,6 +18,7 @@ import {
   previewDeleteScreen,
   previewDeleteWorkstream,
 } from "@/api/screens";
+import { enqueueOrchestrate, orchestrateStartErrorMessage } from "@/api/orchestrate";
 import { AppLayout } from "@/components/AppLayout";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -122,8 +124,14 @@ export default function Reports() {
   const statusMap = rtb ? tree?.statusMap || {} : statusMapSb;
 
   const run = useMutation({
-    mutationFn: async (vars: { scope_type: string; scope_id: string }) => {
-      if (rtb) throw new Error("Not migrated yet");
+    mutationFn: async (vars: { scope_type: "workstream" | "report"; scope_id: string }) => {
+      if (rtb) {
+        return enqueueOrchestrate({
+          scope_type: vars.scope_type,
+          scope_id: vars.scope_id,
+          concurrency,
+        });
+      }
       const { data, error } = await invokeFunction("agent-orchestrate", { ...vars, concurrency });
       if (error) throw error;
       return data;
@@ -137,7 +145,7 @@ export default function Reports() {
         qc.invalidateQueries({ queryKey: ["runs-report", vars.scope_id] });
       }
     },
-    onError: (e: any) => toast.error(e.message),
+    onError: (e: any) => toast.error(orchestrateStartErrorMessage(e)),
   });
 
   const filteredReports = useMemo(() => {
@@ -181,16 +189,24 @@ export default function Reports() {
     if (!confirm(`Cancel ${active.length} active run(s) for ${workstreamName}?`)) return;
     let failed = 0;
     for (const run of active) {
-      const { error } = await supabase
-        .from("runs")
-        .update({
-          status: "cancelled",
-          finished_at: new Date().toISOString(),
-          summary: { cancelled: true, cancelled_from: "screens_ui" },
-        })
-        .eq("id", run.id)
-        .eq("status", "running");
-      if (error) failed += 1;
+      try {
+        if (rtb) {
+          await cancelRunApi(run.id, "screens_ui");
+        } else {
+          const { error } = await supabase
+            .from("runs")
+            .update({
+              status: "cancelled",
+              finished_at: new Date().toISOString(),
+              summary: { cancelled: true, cancelled_from: "screens_ui" },
+            })
+            .eq("id", run.id)
+            .eq("status", "running");
+          if (error) failed += 1;
+        }
+      } catch {
+        failed += 1;
+      }
     }
     if (failed) toast.error(`Failed to cancel ${failed} run(s)`);
     else toast.success(`Cancelled ${active.length} run(s)`);
@@ -233,7 +249,7 @@ export default function Reports() {
               ))}
             </SelectContent>
           </Select>
-          <ConcurrencySelect unit="screens" value={concurrency} onChange={setConcurrency} disabled={run.isPending || rtb} />
+          <ConcurrencySelect unit="screens" value={concurrency} onChange={setConcurrency} disabled={run.isPending} />
           <Button
             size="sm"
             variant="outline"
@@ -316,8 +332,7 @@ export default function Reports() {
                       <Button
                         size="sm"
                         variant="outline"
-                        disabled={rtb || (run.isPending && run.variables?.scope_id === w.id)}
-                        title={rtb ? "Not migrated yet" : undefined}
+                        disabled={run.isPending && run.variables?.scope_id === w.id}
                         onClick={() => run.mutate({ scope_type: "workstream", scope_id: w.id })}
                       >
                         {(run.isPending && run.variables?.scope_id === w.id)
@@ -359,7 +374,6 @@ export default function Reports() {
                       key={r.id}
                       r={r}
                       stats={statusMap?.[r.id]}
-                      agentsBlocked={rtb}
                       onRun={() => run.mutate({ scope_type: "report", scope_id: r.id })}
                       running={
                         (run.isPending && run.variables?.scope_id === r.id) ||

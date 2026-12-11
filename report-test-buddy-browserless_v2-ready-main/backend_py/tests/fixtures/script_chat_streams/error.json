@@ -1,0 +1,14 @@
+[
+  {
+    "type": "start",
+    "messageId": "XuL5R3BiniEWQahv"
+  },
+  {
+    "type": "error",
+    "errorText": "Anthropic AI returned 502."
+  },
+  {
+    "type": "finish",
+    "finishReason": "error"
+  }
+]

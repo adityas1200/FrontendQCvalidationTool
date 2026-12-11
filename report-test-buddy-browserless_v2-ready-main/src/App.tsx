@@ -17,6 +17,7 @@ import ScenarioDetail from "./pages/ScenarioDetail";
 import Scenarios from "./pages/Scenarios";
 import Runs from "./pages/Runs";
 import Checks from "./pages/Checks";
+import ChecksRedirect from "./pages/ChecksRedirect";
 import RunDetail from "./pages/RunDetail";
 import SqlTemplates from "./pages/SqlTemplates";
 import SettingsPage from "./pages/Settings";
@@ -50,14 +51,15 @@ function RtbRoutes() {
       <Route path="/reports" element={<ProtectedRoute><Reports /></ProtectedRoute>} />
       <Route path="/reports/:id" element={<ProtectedRoute><ReportDetail /></ProtectedRoute>} />
       <Route path="/scenarios" element={<ProtectedRoute><Scenarios /></ProtectedRoute>} />
-      <Route path="/scenarios/:id" element={Placeholder} />
+      <Route path="/scenarios/:id" element={<ProtectedRoute><ScenarioDetail /></ProtectedRoute>} />
       <Route path="/runs" element={<ProtectedRoute><Runs /></ProtectedRoute>} />
       <Route path="/runs/:id" element={<ProtectedRoute><RunDetail /></ProtectedRoute>} />
-      <Route path="/checks" element={Placeholder} />
+      {/* retired → redirect; delete Checks.tsx at Supabase removal */}
+      <Route path="/checks" element={<ProtectedRoute><ChecksRedirect /></ProtectedRoute>} />
       <Route path="/tests" element={<Navigate to="/scenarios" replace />} />
       <Route path="/profile" element={<ProtectedRoute><Profile /></ProtectedRoute>} />
       <Route path="/admin/users" element={<ProtectedRoute adminOnly><AdminUsers /></ProtectedRoute>} />
-      <Route path="/settings" element={<ProtectedRoute adminOnly><NotMigrated /></ProtectedRoute>} />
+      <Route path="/settings" element={<ProtectedRoute adminOnly><SettingsPage /></ProtectedRoute>} />
       <Route path="*" element={Placeholder} />
     </Routes>
   );

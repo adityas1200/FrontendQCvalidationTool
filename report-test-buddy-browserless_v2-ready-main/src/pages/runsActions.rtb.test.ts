@@ -14,7 +14,7 @@ describe("tests + runs ACTIONS rtb wiring", () => {
     expect(detail).not.toContain("supabase.co");
   });
 
-  it("Status defer/RCA write note_memory/operator_notes; Run detail does not", () => {
+  it("Status defer/RCA write note_memory/operator_notes; Propose fix hidden in rtb", () => {
     const status = readFileSync(
       resolve(process.cwd(), "src/components/ScenarioResultCard.tsx"),
       "utf8",
@@ -27,9 +27,11 @@ describe("tests + runs ACTIONS rtb wiring", () => {
     expect(status).toContain("saveTestResultAnalysis(trId, body, true)");
     expect(runCard).toContain("deferScenario(scenarioId, false)");
     expect(runCard).toContain("saveTestResultAnalysis(trId, body, false)");
-    expect(status).toContain("Propose fix");
-    expect(runCard).toContain("Propose fix");
-    expect(status).toMatch(/proposeFix[\s\S]*disabled=\{rtb\}/);
+    // Propose fix / healing_proposal UI gated behind !rtb (FEATURE_REMOVAL_PLAN)
+    expect(status).toMatch(/!rtb &&[\s\S]*Propose fix/);
+    expect(runCard).toMatch(/!rtb &&[\s\S]*Propose fix/);
+    expect(status).not.toContain("enqueueHeal");
+    expect(runCard).not.toContain("enqueueHeal");
   });
 
   it("Scenarios restore uses restoreScenario API", () => {

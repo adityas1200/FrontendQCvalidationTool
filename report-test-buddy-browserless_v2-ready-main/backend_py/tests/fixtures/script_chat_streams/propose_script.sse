@@ -1,0 +1,22 @@
+data: {"type":"start","messageId":"msg_tool"}
+
+data: {"type":"start-step"}
+
+data: {"type":"tool-input-start","toolCallId":"call_propose_1","toolName":"proposeScript","title":"Script correction"}
+
+data: {"type":"tool-input-available","toolCallId":"call_propose_1","toolName":"proposeScript","input":{"edits":[{"original":"a","replacement":"b"}],"explanation":"Fix picker"},"title":"Script correction"}
+
+data: {"type":"tool-output-available","toolCallId":"call_propose_1","output":{"code":"export default async ({ page }) => {};","baseCode":"OLD","explanation":"Fix picker"}}
+
+data: {"type":"text-start","id":"msg_tool-text"}
+
+data: {"type":"text-delta","id":"msg_tool-text","delta":"Proposed a script correction."}
+
+data: {"type":"text-end","id":"msg_tool-text"}
+
+data: {"type":"finish-step"}
+
+data: {"type":"finish","finishReason":"stop"}
+
+data: [DONE]
+

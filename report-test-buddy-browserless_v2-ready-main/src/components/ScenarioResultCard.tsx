@@ -9,6 +9,7 @@ import {
   saveTestResultAnalysis,
 } from "@/api/testsStatus";
 import { ApiError } from "@/api/client";
+import { enqueueOrchestrate, orchestrateStartErrorMessage } from "@/api/orchestrate";
 import { invokeFunction } from "@/lib/functions";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -17,6 +18,7 @@ import { StoredResultTable } from "@/components/StoredResultTable";
 import { deriveStoredResultStatus, storedRunLog, storedRunLogIsRca } from "@/lib/kpi-values";
 import { labelFromFilterMap } from "@/lib/latestTestResults";
 import { fetchCanonicalScript } from "@/lib/canonicalScript";
+import { fetchCanonicalScriptApi } from "@/api/scenarios";
 import { ChevronDown, ChevronRight, Wrench, Pencil, Clock, Save, History, Play } from "lucide-react";
 import { toast } from "sonner";
 import { useExecutionLocks } from "@/hooks/useExecutionLocks";
@@ -83,10 +85,15 @@ export function ScenarioResultCard({
             result: l,
           }] : []));
   const { data: scriptInfo, isLoading: scriptInfoLoading } = useQuery({
-    queryKey: ["scenario-script-tolerance", scenarioId],
-    enabled: !rtb,
-    queryFn: async () =>
-      (await fetchCanonicalScript(scenarioId, "assertion_spec")).data,
+    queryKey: ["scenario-script-tolerance", scenarioId, rtb],
+    enabled: !!scenarioId,
+    queryFn: async () => {
+      if (rtb) {
+        const res = await fetchCanonicalScriptApi(scenarioId);
+        return res.script;
+      }
+      return (await fetchCanonicalScript(scenarioId, "assertion_spec")).data;
+    },
     staleTime: 0,
     refetchOnMount: "always",
   });
@@ -126,8 +133,13 @@ export function ScenarioResultCard({
     ? deriveStoredResultStatus({ actual: l.actual, expected: l.expected, spec, scenarioType, diff: l.diff, fallbackStatus: l.status })
     : "pending";
 
+  const [proposingId, setProposingId] = useState<string | null>(null);
+
+  /** Supabase-mode only — hidden in rtb (FEATURE_REMOVAL_PLAN). */
   const proposeFix = async (trId: string) => {
+    if (rtb) return;
     toast.loading("Generating proposal…", { id: trId });
+    setProposingId(trId);
     try {
       const { error } = await invokeFunction("agent-heal", { test_result_id: trId });
       if (error) throw error;
@@ -135,6 +147,8 @@ export function ScenarioResultCard({
       onChanged?.();
     } catch (e: any) {
       toast.error(e.message || "Failed", { id: trId });
+    } finally {
+      setProposingId(null);
     }
   };
 
@@ -186,19 +200,31 @@ export function ScenarioResultCard({
     const toastId = `scenario-run-${scenarioId}-${busyId}`;
     toast.loading(comboId ? "Running filter combination…" : "Running scenario…", { id: toastId });
     try {
-      const { data, error } = await invokeFunction("agent-orchestrate", {
-        scope_type: "scenario",
-        scope_id: scenarioId,
-        single_combo_id: comboId || null,
-        trigger_source: "scenario_status_page",
-        concurrency: 1,
-      });
-      if (error) throw error;
+      let data: { run_id?: string } | null = null;
+      if (rtb) {
+        data = await enqueueOrchestrate({
+          scope_type: "scenario",
+          scope_id: scenarioId,
+          single_combo_id: comboId || null,
+          trigger_source: "scenario_status_page",
+          concurrency: 1,
+        });
+      } else {
+        const res = await invokeFunction("agent-orchestrate", {
+          scope_type: "scenario",
+          scope_id: scenarioId,
+          single_combo_id: comboId || null,
+          trigger_source: "scenario_status_page",
+          concurrency: 1,
+        });
+        if (res.error) throw res.error;
+        data = res.data as { run_id?: string } | null;
+      }
       toast.success(`Run ${String(data?.run_id || "").slice(0, 8) || "started"} is in progress`, { id: toastId });
       queryClient.invalidateQueries({ queryKey: ["active-execution-locks"] });
       onChanged?.();
     } catch (e: any) {
-      toast.error(e?.message || "Could not start the run", { id: toastId });
+      toast.error(orchestrateStartErrorMessage(e), { id: toastId });
     } finally {
       setRunningComboId(null);
     }
@@ -241,9 +267,9 @@ export function ScenarioResultCard({
         <Button
           size="sm"
           variant="outline"
-          disabled={rtb || runningComboId !== null || scenarioRunning}
+          disabled={runningComboId !== null || scenarioRunning}
           onClick={() => void runScenarioCombo(null)}
-          title={rtb ? NOT_MIGRATED : "Run every configured filter combination for this scenario"}
+          title="Run every configured filter combination for this scenario"
         >
           <Play className="h-3 w-3 mr-1" />
           {scenarioRunning
@@ -282,14 +308,12 @@ export function ScenarioResultCard({
                         size="sm"
                         variant="ghost"
                         className="ml-auto h-7"
-                        disabled={rtb || !pair.comboId || runningComboId !== null || scenarioRunning}
+                        disabled={!pair.comboId || runningComboId !== null || scenarioRunning}
                         onClick={() => void runScenarioCombo(pair.comboId)}
                         title={
-                          rtb
-                            ? NOT_MIGRATED
-                            : pair.comboId
-                              ? "Run this filter combination"
-                              : "No configured combination id"
+                          pair.comboId
+                            ? "Run this filter combination"
+                            : "No configured combination id"
                         }
                       >
                         <Play className="h-3 w-3 mr-1" />
@@ -332,7 +356,7 @@ export function ScenarioResultCard({
                   </div>
                 )})}
               </div>
-              {l && latestDerivedStatus !== "pass" && l.healing_proposal && (
+              {!rtb && l && latestDerivedStatus !== "pass" && l.healing_proposal && (
                 <div className="border border-border rounded-md p-2 bg-background/40">
                   <div className="text-muted-foreground mono mb-1">
                     Proposed fix · status: {l.healing_status || "proposed"}
@@ -343,15 +367,15 @@ export function ScenarioResultCard({
             </>
           )}
           <div className="flex flex-wrap gap-2 pt-2 border-t border-border">
-            {l && latestDerivedStatus !== "pass" && (
+            {!rtb && l && latestDerivedStatus !== "pass" && (
               <Button
                 size="sm"
                 variant="outline"
-                disabled={rtb}
-                title={rtb ? NOT_MIGRATED : undefined}
+                disabled={proposingId === l.id}
                 onClick={() => proposeFix(l.id)}
               >
-                <Wrench className="h-3 w-3 mr-1" /> Propose fix
+                <Wrench className="h-3 w-3 mr-1" />
+                {proposingId === l.id ? "Proposing…" : "Propose fix"}
               </Button>
             )}
             <Link to={`/scenarios/${scenarioId}`}>

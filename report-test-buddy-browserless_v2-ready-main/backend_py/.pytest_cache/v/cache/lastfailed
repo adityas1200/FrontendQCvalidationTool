@@ -1,0 +1,6 @@
+{
+  "tests/test_scenario_editor_7a.py::test_f1_unknown_scenario_404[GET-/scenario-versions/f32a06e4-80a7-4c4d-808e-4a51c480b3a6-None]": true,
+  "tests/test_heal_analyze.py": true,
+  "tests/test_heal_script.py": true,
+  "tests/test_scenario_editor_7a.py::test_f1_unknown_scenario_404[GET-/scenario-versions/287a778b-f8a2-4346-9241-084b38a50b93-None]": true
+}

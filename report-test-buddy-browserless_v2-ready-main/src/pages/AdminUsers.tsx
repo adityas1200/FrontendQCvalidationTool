@@ -6,6 +6,7 @@ import * as usersApi from "@/api/users";
 import { ApiError } from "@/api/client";
 
 async function invokeAdminUsers(actionPath: string, body: Record<string, unknown>) {
+  if (isRtbAuth()) throw new Error("invokeAdminUsers is not available in rtb");
   const { invokeFunction } = await import("@/lib/functions");
   return invokeFunction(actionPath, body);
 }

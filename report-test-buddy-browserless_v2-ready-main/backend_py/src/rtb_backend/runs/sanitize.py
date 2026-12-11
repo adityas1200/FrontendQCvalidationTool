@@ -37,6 +37,8 @@ SUMMARY_ALLOWLIST = frozenset(
         "cancelled",
         "cancelled_from",
         "in_progress",
+        "source",
+        "created_by",  # K3 audit — runs have no owner column; FE insert set none
     }
 )
 
@@ -227,12 +229,13 @@ def is_supabase_or_signed_url(url: str | None) -> bool:
 
 
 def screenshot_view(url: str | None) -> dict[str, Any]:
-    """Never return supabase.co or signed URLs. Local/runtime paths OK."""
+    """K6: never return signed/Supabase URLs. Object keys → status only (bytes via result endpoint)."""
     if not url or not str(url).strip():
         return {
             "has_screenshot": False,
             "screenshot_available": False,
             "screenshot_url": None,
+            "screenshot_status": None,
         }
     raw = str(url).strip()
     if is_supabase_or_signed_url(raw):
@@ -240,10 +243,37 @@ def screenshot_view(url: str | None) -> dict[str, Any]:
             "has_screenshot": True,
             "screenshot_available": False,
             "screenshot_url": None,
+            "screenshot_status": "screenshot_expired",
         }
-    # Relative runtime paths (/screenshot/…) or localhost are fine.
+    # Object key (runs/.../x.png) — check store if available
+    if raw.startswith("runs/") or raw.startswith("job-code/"):
+        try:
+            from rtb_backend.artifacts.store import get_artifact_store
+
+            if not get_artifact_store().exists(raw):
+                return {
+                    "has_screenshot": True,
+                    "screenshot_available": False,
+                    "screenshot_url": None,
+                    "screenshot_status": "screenshot_expired",
+                }
+        except Exception:
+            return {
+                "has_screenshot": True,
+                "screenshot_available": False,
+                "screenshot_url": None,
+                "screenshot_status": "screenshot_expired",
+            }
+        return {
+            "has_screenshot": True,
+            "screenshot_available": True,
+            "screenshot_url": None,  # never hand key/URL; use GET /test-results/{id}/screenshot
+            "screenshot_status": "available",
+        }
+    # Legacy non-key paths (cannot stream) → expired
     return {
         "has_screenshot": True,
-        "screenshot_available": True,
-        "screenshot_url": raw,
+        "screenshot_available": False,
+        "screenshot_url": None,
+        "screenshot_status": "screenshot_expired",
     }

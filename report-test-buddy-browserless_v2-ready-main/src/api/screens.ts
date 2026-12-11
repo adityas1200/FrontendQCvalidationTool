@@ -250,3 +250,11 @@ export function deleteScheduleApi(reportId: string, scheduleId: string) {
     method: "DELETE",
   });
 }
+
+/** #6 generate-scenarios — enqueue job; poll via pollJobUntilDone. */
+export function enqueueGenerateScenarios(reportId: string, context: string) {
+  return apiFetch<{ job_id: string }>(`/api/v1/reports/${reportId}/generate-scenarios`, {
+    method: "POST",
+    json: { context },
+  });
+}

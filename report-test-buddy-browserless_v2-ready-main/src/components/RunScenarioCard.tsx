@@ -19,6 +19,7 @@ import { ChevronDown, ChevronRight, Wrench, Pencil, Clock, Save, History } from 
 import { toast } from "sonner";
 import { StoredResultTable } from "@/components/StoredResultTable";
 import { fetchCanonicalScript } from "@/lib/canonicalScript";
+import { fetchCanonicalScriptApi } from "@/api/scenarios";
 import { configuredKpiNames, deriveStoredResultStatus } from "@/lib/kpi-values";
 import {
   aggregateComboExecutionAudits,
@@ -89,10 +90,15 @@ export function RunScenarioCard({
   const [open, setOpen] = useState(!!defaultOpen);
   const latest = results[0];
   const { data: script } = useQuery({
-    queryKey: ["scenario-tolerances", scenarioId],
-    enabled: !rtb,
-    queryFn: async () =>
-      (await fetchCanonicalScript(scenarioId, "assertion_spec")).data,
+    queryKey: ["scenario-tolerances", scenarioId, rtb],
+    enabled: !!scenarioId,
+    queryFn: async () => {
+      if (rtb) {
+        const res = await fetchCanonicalScriptApi(scenarioId);
+        return res.script;
+      }
+      return (await fetchCanonicalScript(scenarioId, "assertion_spec")).data;
+    },
     staleTime: 0,
     refetchOnMount: "always",
   });
@@ -113,8 +119,13 @@ export function RunScenarioCard({
     })),
   [results, spec, scenarioType]);
 
+  const [proposingId, setProposingId] = useState<string | null>(null);
+
+  /** Supabase-mode only — hidden in rtb (FEATURE_REMOVAL_PLAN). */
   const proposeFix = async (trId: string) => {
+    if (rtb) return;
     toast.loading("Generating proposal…", { id: trId });
+    setProposingId(trId);
     try {
       const { error } = await invokeFunction("agent-heal", { test_result_id: trId });
       if (error) throw error;
@@ -122,6 +133,8 @@ export function RunScenarioCard({
       onChanged?.();
     } catch (e: any) {
       toast.error(e.message || "Failed", { id: trId });
+    } finally {
+      setProposingId(null);
     }
   };
 
@@ -242,7 +255,7 @@ export function RunScenarioCard({
               <span>{latest.analysis}</span>
             </div>
           )}
-          {latest?.healing_proposal && showLatestFailureDetails && (
+          {!rtb && latest?.healing_proposal && showLatestFailureDetails && (
             <div className="border border-border rounded-md p-2 bg-background/40">
               <div className="text-muted-foreground mono mb-1">
                 Proposed fix · status: {latest.healing_status || "proposed"}
@@ -264,15 +277,15 @@ export function RunScenarioCard({
             />
           )}
           <div className="flex flex-wrap gap-2 pt-2 border-t border-border">
-            {latest && showLatestFailureDetails && (
+            {!rtb && latest && showLatestFailureDetails && (
               <Button
                 size="sm"
                 variant="outline"
-                disabled={rtb}
-                title={rtb ? NOT_MIGRATED : undefined}
+                disabled={proposingId === latest.id}
                 onClick={() => proposeFix(latest.id)}
               >
-                <Wrench className="h-3 w-3 mr-1" /> Propose fix
+                <Wrench className="h-3 w-3 mr-1" />
+                {proposingId === latest.id ? "Proposing…" : "Propose fix"}
               </Button>
             )}
             <Link to={`/scenarios/${scenarioId}`}>

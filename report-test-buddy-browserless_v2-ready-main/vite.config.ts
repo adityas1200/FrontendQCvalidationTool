@@ -40,9 +40,12 @@ export default defineConfig(() => ({
         proxyTimeout: 900_000,
       },
       // Python FastAPI (cookie auth + /api/v1/*). Used when VITE_AUTH_MODE=rtb.
+      // Agent chat SSE needs long idle (parity with /functions/v1 900s).
       "/api": {
         target: pythonApiTarget,
         changeOrigin: true,
+        timeout: 900_000,
+        proxyTimeout: 900_000,
       },
     },
   },

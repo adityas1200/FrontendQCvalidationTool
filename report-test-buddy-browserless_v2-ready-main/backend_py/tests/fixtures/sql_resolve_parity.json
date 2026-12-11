@@ -1,0 +1,390 @@
+[
+  {
+    "name": "colon_sub",
+    "sql": "SELECT * FROM t WHERE brand = :brand",
+    "filters": {
+      "brand": "Bayer"
+    },
+    "filter_pairs": [],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT * FROM t WHERE brand = \"Bayer\"",
+    "expected_alias": "t"
+  },
+  {
+    "name": "simple_append",
+    "sql": "SELECT a FROM sales s",
+    "filters": null,
+    "filter_pairs": [
+      {
+        "be": "REGION",
+        "value": "West"
+      }
+    ],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT a FROM sales s WHERE \"s\".\"REGION\" = 'West' ",
+    "expected_alias": "s"
+  },
+  {
+    "name": "join_qualify",
+    "sql": "SELECT REGION FROM sales s JOIN dim d ON s.id=d.id",
+    "filters": null,
+    "filter_pairs": [
+      {
+        "be": "REGION",
+        "value": "East"
+      }
+    ],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT \"s\".\"REGION\" FROM sales s JOIN dim d ON s.id=d.id WHERE \"s\".\"REGION\" = 'East' ",
+    "expected_alias": "s"
+  },
+  {
+    "name": "existing_eq",
+    "sql": "SELECT * FROM t WHERE REGION = 'Old'",
+    "filters": null,
+    "filter_pairs": [
+      {
+        "be": "REGION",
+        "value": "New"
+      }
+    ],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT * FROM t WHERE \"t\".\"REGION\" = 'New'",
+    "expected_alias": "t"
+  },
+  {
+    "name": "where_plus_order",
+    "sql": "SELECT * FROM t ORDER BY 1",
+    "filters": null,
+    "filter_pairs": [
+      {
+        "be": "X",
+        "value": "1"
+      }
+    ],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT * FROM t WHERE \"t\".\"X\" = '1' ORDER BY 1",
+    "expected_alias": "t"
+  },
+  {
+    "name": "legacy_where",
+    "sql": "SELECT * FROM sales s",
+    "filters": null,
+    "filter_pairs": [],
+    "where_clause": "REGION = 'West'",
+    "expected_resolved_sql": "SELECT * FROM sales s WHERE \"s\".\"REGION\" = 'West' ",
+    "expected_alias": "s"
+  },
+  {
+    "name": "and_existing_where",
+    "sql": "SELECT * FROM t WHERE a = 1",
+    "filters": null,
+    "filter_pairs": [
+      {
+        "be": "b",
+        "value": "2"
+      }
+    ],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT * FROM t WHERE a = 1 AND (\"t\".\"b\" = '2') ",
+    "expected_alias": "t"
+  },
+  {
+    "name": "quote_escape",
+    "sql": "SELECT * FROM t",
+    "filters": null,
+    "filter_pairs": [
+      {
+        "be": "nm",
+        "value": "O'Brien"
+      }
+    ],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT * FROM t WHERE \"t\".\"nm\" = 'O''Brien' ",
+    "expected_alias": "t"
+  },
+  {
+    "name": "subquery_where_inject",
+    "sql": "SELECT * FROM (SELECT 1 AS REGION FROM dual) s WHERE 1=1 ORDER BY 1",
+    "filters": null,
+    "filter_pairs": [
+      {
+        "be": "REGION",
+        "value": "Z"
+      }
+    ],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT * FROM (SELECT 1 AS REGION FROM dual) s WHERE 1=1 AND (\"s\".\"REGION\" = 'Z') ORDER BY 1",
+    "expected_alias": "s"
+  },
+  {
+    "name": "colon_in_list",
+    "sql": "SELECT * FROM t WHERE brand IN (:brands)",
+    "filters": {
+      "brands": [
+        "Bayer",
+        "Monsanto"
+      ]
+    },
+    "filter_pairs": [],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT * FROM t WHERE brand IN ([\"Bayer\",\"Monsanto\"])",
+    "expected_alias": "t"
+  },
+  {
+    "name": "colon_multi_select_string",
+    "sql": "SELECT * FROM t WHERE region IN (:regions)",
+    "filters": {
+      "regions": "East,West"
+    },
+    "filter_pairs": [],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT * FROM t WHERE region IN (\"East,West\")",
+    "expected_alias": "t"
+  },
+  {
+    "name": "colon_date_string",
+    "sql": "SELECT * FROM t WHERE d = :as_of",
+    "filters": {
+      "as_of": "2024-01-15"
+    },
+    "filter_pairs": [],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT * FROM t WHERE d = \"2024-01-15\"",
+    "expected_alias": "t"
+  },
+  {
+    "name": "colon_null",
+    "sql": "SELECT * FROM t WHERE x = :x",
+    "filters": {
+      "x": null
+    },
+    "filter_pairs": [],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT * FROM t WHERE x = null",
+    "expected_alias": "t"
+  },
+  {
+    "name": "colon_empty_string",
+    "sql": "SELECT * FROM t WHERE x = :x",
+    "filters": {
+      "x": ""
+    },
+    "filter_pairs": [],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT * FROM t WHERE x = \"\"",
+    "expected_alias": "t"
+  },
+  {
+    "name": "colon_number",
+    "sql": "SELECT * FROM t WHERE n = :n",
+    "filters": {
+      "n": 42
+    },
+    "filter_pairs": [],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT * FROM t WHERE n = 42",
+    "expected_alias": "t"
+  },
+  {
+    "name": "colon_number_vs_string",
+    "sql": "SELECT * FROM t WHERE n = :n AND s = :s",
+    "filters": {
+      "n": 42,
+      "s": "42"
+    },
+    "filter_pairs": [],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT * FROM t WHERE n = 42 AND s = \"42\"",
+    "expected_alias": "t"
+  },
+  {
+    "name": "pair_empty_value",
+    "sql": "SELECT * FROM t",
+    "filters": null,
+    "filter_pairs": [
+      {
+        "be": "REGION",
+        "value": ""
+      }
+    ],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT * FROM t WHERE \"t\".\"REGION\" = '' ",
+    "expected_alias": "t"
+  },
+  {
+    "name": "pair_double_quotes_in_value",
+    "sql": "SELECT * FROM t",
+    "filters": null,
+    "filter_pairs": [
+      {
+        "be": "nm",
+        "value": "say \"hi\""
+      }
+    ],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT * FROM t WHERE \"t\".\"nm\" = 'say \"hi\"' ",
+    "expected_alias": "t"
+  },
+  {
+    "name": "pair_apostrophe_and_quotes",
+    "sql": "SELECT * FROM t",
+    "filters": null,
+    "filter_pairs": [
+      {
+        "be": "nm",
+        "value": "O'Brien \"Jr\""
+      }
+    ],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT * FROM t WHERE \"t\".\"nm\" = 'O''Brien \"Jr\"' ",
+    "expected_alias": "t"
+  },
+  {
+    "name": "pair_unicode",
+    "sql": "SELECT * FROM t",
+    "filters": null,
+    "filter_pairs": [
+      {
+        "be": "nm",
+        "value": "München 東京"
+      }
+    ],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT * FROM t WHERE \"t\".\"nm\" = 'München 東京' ",
+    "expected_alias": "t"
+  },
+  {
+    "name": "alias_from_as",
+    "sql": "SELECT * FROM sales AS s",
+    "filters": null,
+    "filter_pairs": [
+      {
+        "be": "REGION",
+        "value": "West"
+      }
+    ],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT * FROM sales AS s WHERE \"s\".\"REGION\" = 'West' ",
+    "expected_alias": "s"
+  },
+  {
+    "name": "bare_table_no_alias",
+    "sql": "SELECT * FROM sales",
+    "filters": null,
+    "filter_pairs": [
+      {
+        "be": "REGION",
+        "value": "West"
+      }
+    ],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT * FROM sales WHERE \"sales\".\"REGION\" = 'West' ",
+    "expected_alias": "sales"
+  },
+  {
+    "name": "no_where_then_group_by",
+    "sql": "SELECT REGION, count(*) FROM sales s GROUP BY REGION",
+    "filters": null,
+    "filter_pairs": [
+      {
+        "be": "CHANNEL",
+        "value": "Retail"
+      }
+    ],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT REGION, count(*) FROM sales s WHERE \"s\".\"CHANNEL\" = 'Retail' GROUP BY REGION",
+    "expected_alias": "s"
+  },
+  {
+    "name": "existing_where_then_order_by",
+    "sql": "SELECT * FROM sales s WHERE 1=1 ORDER BY REGION",
+    "filters": null,
+    "filter_pairs": [
+      {
+        "be": "REGION",
+        "value": "West"
+      }
+    ],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT * FROM sales s WHERE 1=1 AND (\"s\".\"REGION\" = 'West') ORDER BY REGION",
+    "expected_alias": "s"
+  },
+  {
+    "name": "colon_name_used_twice",
+    "sql": "SELECT * FROM t WHERE a = :brand OR b = :brand",
+    "filters": {
+      "brand": "Bayer"
+    },
+    "filter_pairs": [],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT * FROM t WHERE a = \"Bayer\" OR b = \"Bayer\"",
+    "expected_alias": "t"
+  },
+  {
+    "name": "legacy_where_with_alias_qualify",
+    "sql": "SELECT * FROM sales s JOIN dim d ON s.id=d.id",
+    "filters": null,
+    "filter_pairs": [],
+    "where_clause": "REGION = 'West'",
+    "expected_resolved_sql": "SELECT * FROM sales s JOIN dim d ON s.id=d.id WHERE \"s\".\"REGION\" = 'West' ",
+    "expected_alias": "s"
+  },
+  {
+    "name": "legacy_where_ignored_when_pairs",
+    "sql": "SELECT * FROM t",
+    "filters": null,
+    "filter_pairs": [
+      {
+        "be": "A",
+        "value": "1"
+      }
+    ],
+    "where_clause": "SHOULD_NOT_APPLY = 'x'",
+    "expected_resolved_sql": "SELECT * FROM t WHERE \"t\".\"A\" = '1' ",
+    "expected_alias": "t"
+  },
+  {
+    "name": "multi_pairs_append",
+    "sql": "SELECT * FROM t",
+    "filters": null,
+    "filter_pairs": [
+      {
+        "be": "REGION",
+        "value": "West"
+      },
+      {
+        "be": "CHANNEL",
+        "value": "Retail"
+      }
+    ],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT * FROM t WHERE \"t\".\"REGION\" = 'West' AND \"t\".\"CHANNEL\" = 'Retail' ",
+    "expected_alias": "t"
+  },
+  {
+    "name": "colon_bool",
+    "sql": "SELECT * FROM t WHERE flag = :flag",
+    "filters": {
+      "flag": true
+    },
+    "filter_pairs": [],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT * FROM t WHERE flag = true",
+    "expected_alias": "t"
+  },
+  {
+    "name": "where_plus_having_tail",
+    "sql": "SELECT REGION, count(*) c FROM sales s GROUP BY REGION HAVING count(*) > 0",
+    "filters": null,
+    "filter_pairs": [
+      {
+        "be": "CHANNEL",
+        "value": "Online"
+      }
+    ],
+    "where_clause": "",
+    "expected_resolved_sql": "SELECT REGION, count(*) c FROM sales s WHERE \"s\".\"CHANNEL\" = 'Online' GROUP BY REGION HAVING count(*) > 0",
+    "expected_alias": "s"
+  }
+]

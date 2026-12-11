@@ -78,7 +78,8 @@ def assert_not_supabase_database_url(database_url: str) -> None:
         )
 
 
-def init_engine(settings: Settings | None = None) -> Engine:
+def init_engine(settings: Settings | None = None, *, min_pool_size: int | None = None) -> Engine:
+    """``min_pool_size`` (W4): worker process raises the pool to cover its threads."""
     global _engine, _SessionLocal
     settings = settings or get_settings()
     if not settings.database_url.strip():
@@ -89,7 +90,7 @@ def init_engine(settings: Settings | None = None) -> Engine:
     # Avoid duplicate sslmode in URL conflicting with connect_args
     _engine = create_engine(
         url,
-        pool_size=settings.pg_pool_size,
+        pool_size=max(settings.pg_pool_size, min_pool_size or 0),
         max_overflow=settings.pg_max_overflow,
         pool_pre_ping=True,
         connect_args={k: v for k, v in connect_args.items() if k != "sslmode"},

@@ -490,7 +490,8 @@ flowchart TD
 | Phase 2 SQL repos | **Not done** |
 | Phase 3 data load + `DB_BACKEND=rds` | **Not done** |
 | Phase 4 Auth off Supabase | **Not done** |
-| Phase 5 EventBridge / single scheduler | **Not done** |
+| Phase 5 EventBridge / single scheduler | **Not done** — Python `#12` ticker is inside worker (`SCHEDULER_ENABLED`); at cutover disable Deno `SCHEDULE_TICK_ENABLED` + Supabase `pg_cron` (see [`SCHEDULE_TICK_PLAN.md`](./SCHEDULE_TICK_PLAN.md) R4) |
+| Phase 3/5 **data-load burst guard** | After loading backup into RTB DB, operator runs: `UPDATE public.schedules SET last_run_at = now() WHERE enabled = true;` **before** `SCHEDULER_ENABLED=true` (R5) |
 | Phase 6 Remove Supabase from lower | **Not done** |
 | `rtb_prod` + prod cutover | **Not done** |
 | Lovable banned on branch | **Policy — enforce in process** |

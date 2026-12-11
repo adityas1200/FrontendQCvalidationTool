@@ -325,8 +325,11 @@ def test_run_results_omit_payloads_and_strip_secrets(app_client, database_url):
     local = app_client.get(f"/api/v1/runs/{ids['run_done']}/results/{ids['tr_pass']}")
     assert local.status_code == 200
     lp = local.json()
-    assert lp["screenshot_available"] is True
-    assert lp["screenshot_url"] == "/screenshot/local-demo.png"
+    # K6: never hand raw/legacy paths; non-key legacy → expired status
+    assert lp["has_screenshot"] is True
+    assert lp["screenshot_available"] is False
+    assert lp["screenshot_url"] is None
+    assert lp["screenshot_status"] == "screenshot_expired"
     # Seeded expected had password; actual had api_key — strip only, keep KPI values.
     assert lp["expected"] == {"kpi": 1}
     assert lp["actual"] == {"kpi": 1}
@@ -339,12 +342,14 @@ def test_screenshot_view_helper_never_returns_supabase():
     assert out["has_screenshot"] is True
     assert out["screenshot_available"] is False
     assert out["screenshot_url"] is None
+    assert out["screenshot_status"] == "screenshot_expired"
     signed = screenshot_view(
         "https://cdn.example.invalid/shot.png?X-Amz-Signature=deadbeef&X-Amz-Credential=x"
     )
     assert signed["has_screenshot"] is True
     assert signed["screenshot_available"] is False
     assert signed["screenshot_url"] is None
+    assert signed["screenshot_status"] == "screenshot_expired"
 
 
 def test_summary_allowlist_exact_keys():
@@ -362,6 +367,8 @@ def test_summary_allowlist_exact_keys():
             "cancelled",
             "cancelled_from",
             "in_progress",
+            "source",
+            "created_by",
         }
     )
     cleaned = allowlist_summary(

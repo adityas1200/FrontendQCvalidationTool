@@ -1,0 +1,16 @@
+{
+  "input": {
+    "extracted": {
+      "result": {
+        "kpis": {
+          "NRx": 12,
+          "TRx": 34
+        }
+      }
+    }
+  },
+  "expected": {
+    "NRx": 12,
+    "TRx": 34
+  }
+}
