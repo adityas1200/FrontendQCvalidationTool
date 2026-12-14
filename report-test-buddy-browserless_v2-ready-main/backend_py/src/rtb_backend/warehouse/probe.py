@@ -1,4 +1,4 @@
-"""Settings warehouse connectivity probe — sync, 20s hard timeout, fakes in pytest."""
+"""Settings warehouse connectivity probe — sync, 60s hard timeout, fakes in pytest."""
 
 from __future__ import annotations
 
@@ -17,7 +17,9 @@ from rtb_backend.warehouse.secrets import resolve_secret_for_warehouse_test
 
 _log = logging.getLogger("rtb.warehouse.probe")
 
-PROBE_TIMEOUT_S = 20.0
+# 60s: via the corporate proxy a Snowflake connect takes ~20-30s (slow TLS per
+# request + OCSP fetch timeouts). 20s produced false "timed out" results.
+PROBE_TIMEOUT_S = 60.0
 _test_limiter = SlidingWindowRateLimiter(10, 60)
 
 # Pytest injects a fake — never dial Snowflake in tests.

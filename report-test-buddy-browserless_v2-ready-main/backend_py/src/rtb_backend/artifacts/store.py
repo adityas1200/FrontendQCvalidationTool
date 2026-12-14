@@ -16,6 +16,7 @@ Open item (not this batch): old **Supabase Storage** screenshots are **NOT migra
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from pathlib import Path
@@ -29,6 +30,8 @@ S3_BUCKET_REQUIREMENTS = (
     "sse_encryption",
     "presigned_get_only",
 )
+
+_log = logging.getLogger("rtb.artifacts")
 
 _SAFE = re.compile(r"^[a-zA-Z0-9._-]+$")
 
@@ -132,14 +135,16 @@ class MinioArtifactStore:
     def __init__(
         self,
         *,
-        endpoint_url: str,
+        endpoint_url: str | None,
         bucket: str,
-        access_key: str,
-        secret_key: str,
+        access_key: str | None,
+        secret_key: str | None,
         region: str = "us-east-1",
         client: object | None = None,
     ) -> None:
-        self.endpoint_url = endpoint_url.rstrip("/")
+        # None endpoint → boto3 resolves the real AWS regional endpoint.
+        # None keys → boto3 default credential chain (ECS task role on AWS).
+        self.endpoint_url = endpoint_url.rstrip("/") if endpoint_url else None
         self.bucket = bucket
         self.region = region
         if client is not None:
@@ -147,13 +152,13 @@ class MinioArtifactStore:
         else:
             import boto3  # type: ignore
 
-            self._client = boto3.client(
-                "s3",
-                endpoint_url=self.endpoint_url,
-                aws_access_key_id=access_key,
-                aws_secret_access_key=secret_key,
-                region_name=region,
-            )
+            kwargs: dict[str, str] = {"region_name": region}
+            if self.endpoint_url:
+                kwargs["endpoint_url"] = self.endpoint_url
+            if access_key and secret_key:
+                kwargs["aws_access_key_id"] = access_key
+                kwargs["aws_secret_access_key"] = secret_key
+            self._client = boto3.client("s3", **kwargs)
 
     def put_bytes(self, key: str, data: bytes, *, content_type: str) -> str:
         self._client.put_object(
@@ -217,11 +222,67 @@ def set_artifact_store_override(store: ArtifactStore | None) -> None:
     _STORE_OVERRIDE = store
 
 
+class ArtifactStoreConfigError(RuntimeError):
+    """Raised at startup when the artifact store env is incomplete."""
+
+
+def _env(name: str) -> str | None:
+    v = (os.environ.get(name) or "").strip()
+    return v or None
+
+
+def _artifact_backend() -> str:
+    return (os.environ.get("ARTIFACT_BACKEND") or "filesystem").strip().lower()
+
+
+def _s3_settings() -> dict[str, str | None]:
+    """ARTIFACT_BACKEND=s3 settings. No MinIO / localhost / minioadmin fallbacks."""
+    bucket = _env("ARTIFACT_S3_BUCKET")
+    if not bucket:
+        raise ArtifactStoreConfigError(
+            "ARTIFACT_S3_BUCKET is required when ARTIFACT_BACKEND=s3"
+        )
+    access_key = _env("ARTIFACT_S3_ACCESS_KEY")
+    secret_key = _env("ARTIFACT_S3_SECRET_KEY")
+    if bool(access_key) != bool(secret_key):
+        raise ArtifactStoreConfigError(
+            "ARTIFACT_S3_ACCESS_KEY and ARTIFACT_S3_SECRET_KEY must be set together "
+            "(or both unset to use the default AWS credential chain / ECS task role)"
+        )
+    return {
+        "endpoint_url": _env("ARTIFACT_S3_ENDPOINT"),
+        "bucket": bucket,
+        "access_key": access_key,
+        "secret_key": secret_key,
+        "region": _env("ARTIFACT_S3_REGION") or "us-east-1",
+    }
+
+
+def validate_artifact_store_config() -> None:
+    """Fail fast on bad artifact env; log backend/bucket/region only (never creds)."""
+    backend = _artifact_backend()
+    if backend == "s3":
+        s = _s3_settings()
+        _log.info(
+            "artifact_store backend=s3 bucket=%s region=%s", s["bucket"], s["region"]
+        )
+    elif backend == "minio":
+        _log.info(
+            "artifact_store backend=minio bucket=%s region=%s",
+            os.environ.get("ARTIFACT_S3_BUCKET") or "rtb-artifacts",
+            os.environ.get("ARTIFACT_S3_REGION") or "us-east-1",
+        )
+    else:
+        _log.info("artifact_store backend=filesystem")
+
+
 def get_artifact_store() -> ArtifactStore:
     if _STORE_OVERRIDE is not None:
         return _STORE_OVERRIDE
-    backend = (os.environ.get("ARTIFACT_BACKEND") or "filesystem").strip().lower()
-    if backend in {"minio", "s3"}:
+    backend = _artifact_backend()
+    if backend == "s3":
+        return MinioArtifactStore(**_s3_settings())  # type: ignore[arg-type]
+    if backend == "minio":
         return MinioArtifactStore(
             endpoint_url=os.environ.get("ARTIFACT_S3_ENDPOINT")
             or os.environ.get("MINIO_ENDPOINT")

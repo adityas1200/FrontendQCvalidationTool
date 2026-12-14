@@ -30,11 +30,17 @@
   ARG VITE_SUPABASE_PROJECT_ID
   ARG VITE_USE_LOCAL_BACKEND=true
   ARG VITE_RUN_SESSION_REFRESH=true
+  # "supabase" (default, unchanged) or "rtb" (Python backend via /api/v1 on this origin).
+  ARG VITE_AUTH_MODE=supabase
+  # Dev-proxy target only (vite.config.ts); the browser calls relative /api/v1/...
+  ARG VITE_PYTHON_API_URL=
   ENV VITE_SUPABASE_URL=$VITE_SUPABASE_URL \
       VITE_SUPABASE_PUBLISHABLE_KEY=$VITE_SUPABASE_PUBLISHABLE_KEY \
       VITE_SUPABASE_PROJECT_ID=$VITE_SUPABASE_PROJECT_ID \
       VITE_USE_LOCAL_BACKEND=$VITE_USE_LOCAL_BACKEND \
-      VITE_RUN_SESSION_REFRESH=$VITE_RUN_SESSION_REFRESH
+      VITE_RUN_SESSION_REFRESH=$VITE_RUN_SESSION_REFRESH \
+      VITE_AUTH_MODE=$VITE_AUTH_MODE \
+      VITE_PYTHON_API_URL=$VITE_PYTHON_API_URL
   
   COPY . .
   RUN npm run build
@@ -42,9 +48,22 @@
   # ---------- Runtime stage ----------
 FROM public.ecr.aws/docker/library/nginx:1.27-alpine
 
-ENV BACKEND_UPSTREAM=backend:8000
+# Same build arg as the build stage; picks the nginx template.
+#   rtb      -> nginx.rtb.conf.template (no /functions/v1 proxy, no BACKEND_UPSTREAM, no resolver)
+#   otherwise -> nginx.runtime.conf.template (unchanged Supabase/Deno behaviour)
+ARG VITE_AUTH_MODE=supabase
 
-COPY nginx.runtime.conf.template /etc/nginx/templates/default.conf.template
+# Read only by nginx.runtime.conf.template (Supabase mode); the rtb template never uses it.
+ENV BACKEND_UPSTREAM=backend:8000
+# Python API (same ECS task → localhost). Used by location /api/v1/ in both templates.
+ENV API_UPSTREAM=127.0.0.1:8100
+
+COPY nginx.runtime.conf.template nginx.rtb.conf.template /tmp/nginx-templates/
+RUN set -e; mkdir -p /etc/nginx/templates; \
+    if [ "$VITE_AUTH_MODE" = "rtb" ]; then t=nginx.rtb.conf.template; else t=nginx.runtime.conf.template; fi; \
+    cp "/tmp/nginx-templates/$t" /etc/nginx/templates/default.conf.template; \
+    rm -rf /tmp/nginx-templates; \
+    echo "nginx template: $t (VITE_AUTH_MODE=$VITE_AUTH_MODE)"
 COPY --from=build /app/dist /usr/share/nginx/html
 
 EXPOSE 80

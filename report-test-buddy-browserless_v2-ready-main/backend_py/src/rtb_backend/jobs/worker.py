@@ -9,7 +9,8 @@ import socket
 import threading
 import time
 import uuid
-from typing import Callable
+from typing import Callable, Mapping
+from urllib.parse import urlparse
 from uuid import UUID
 
 from rtb_backend.config import get_settings
@@ -231,9 +232,13 @@ def run_worker_once(
         db.close()
 
 
+_STOP_REASON: dict[str, str] = {}
+
+
 def _install_signal_handlers() -> None:
     def _handler(signum: int, _frame: object) -> None:
         _log.info("worker_signal signum=%s", signum)
+        _STOP_REASON.setdefault("reason", f"signal:{signum}")
         _STOP_EVENT.set()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -258,6 +263,46 @@ def worker_pool_min_size(n_workers: int) -> int:
     return n_workers * 3 + 2
 
 
+DEFAULT_BROWSERLESS_HOST = "http://127.0.0.1:3000"  # same default as browserless/runner.py
+
+
+def worker_config_problems(database_url: str | None, environ: Mapping[str, str]) -> list[str]:
+    """Names (never values) of required worker settings that are missing."""
+    missing: list[str] = []
+    if not (database_url or "").strip():
+        missing.append("DATABASE_URL")
+    if not (environ.get("BROWSERLESS_TOKEN") or "").strip():
+        missing.append("BROWSERLESS_TOKEN")
+    return missing
+
+
+def _safe_host(url: str | None) -> str:
+    """scheme://host:port only — drops user, password, path and query (tokens)."""
+    p = urlparse((url or "").strip())
+    if not p.hostname:
+        return "-"
+    port = f":{p.port}" if p.port else ""
+    scheme = f"{p.scheme}://" if p.scheme and not p.scheme.startswith("postgres") else ""
+    return f"{scheme}{p.hostname}{port}"
+
+
+def describe_worker_startup(database_url: str | None, environ: Mapping[str, str]) -> dict[str, str]:
+    from rtb_backend import __version__
+    from rtb_backend.jobs.schedule_tick import scheduler_enabled
+
+    db = urlparse((database_url or "").strip())
+    return {
+        "version": __version__,
+        "db_host": _safe_host(database_url),
+        "db_name": (db.path or "/").lstrip("/") or "-",
+        "browserless_host": _safe_host(
+            environ.get("BROWSERLESS_HOST") or DEFAULT_BROWSERLESS_HOST
+        ),
+        "scheduler": "on" if scheduler_enabled() else "off",
+        "concurrency": str(worker_concurrency()),
+    }
+
+
 def run_worker_loop(
     *,
     poll_idle_s: float | None = None,
@@ -268,7 +313,39 @@ def run_worker_loop(
     stop = stop_event or _STOP_EVENT
     if stop_event is None:
         _STOP_EVENT.clear()
+        _STOP_REASON.clear()
+    reason = "unknown"
+    try:
+        _run_worker_loop_inner(
+            stop=stop,
+            own_signals=stop_event is None,
+            poll_idle_s=poll_idle_s,
+            lease_seconds_arg=lease_seconds_arg,
+            shutdown_grace_s=shutdown_grace_s,
+        )
+        reason = _STOP_REASON.get("reason") or (
+            "stop_requested" if stop.is_set() else "threads_exited"
+        )
+    except BaseException as e:
+        reason = f"error:{type(e).__name__}"
+        _log.exception("worker_failed")
+        raise
+    finally:
+        _log.info("worker_stop reason=%s", reason)
+
+
+def _run_worker_loop_inner(
+    *,
+    stop: threading.Event,
+    own_signals: bool,
+    poll_idle_s: float | None,
+    lease_seconds_arg: int | None,
+    shutdown_grace_s: float | None,
+) -> None:
     settings = get_settings()
+    from rtb_backend.artifacts.store import validate_artifact_store_config
+
+    validate_artifact_store_config()  # fail fast (e.g. s3 without bucket)
     n_workers = worker_concurrency()
     init_engine(settings, min_pool_size=worker_pool_min_size(n_workers))
     base_wid = _worker_id()
@@ -276,12 +353,19 @@ def run_worker_loop(
     idle = poll_idle_s if poll_idle_s is not None else poll_idle_seconds()
     hb = heartbeat_interval_seconds()
     grace = shutdown_grace_s if shutdown_grace_s is not None else worker_shutdown_grace_s(lease)
-    if stop_event is None:
+    if own_signals:
         _install_signal_handlers()
+    info = describe_worker_startup(settings.database_url, os.environ)
     _log.info(
-        "worker_start id=%s workers=%s lease_s=%s heartbeat_interval_s=%s poll_idle_s=%s",
+        "worker_start version=%s db_host=%s db_name=%s browserless_host=%s scheduler=%s "
+        "concurrency=%s id=%s lease_s=%s heartbeat_interval_s=%s poll_idle_s=%s",
+        info["version"],
+        info["db_host"],
+        info["db_name"],
+        info["browserless_host"],
+        info["scheduler"],
+        info["concurrency"],
         base_wid,
-        n_workers,
         lease,
         hb,
         idle,

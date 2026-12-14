@@ -39,17 +39,19 @@ def resolve_mstr_secret(
     reference: str | None,
     lookup: Callable[[str], str | None] | None = None,
 ) -> str | None:
-    """MSTR credential_profiles.password_secret_ref: ENV_NAME → env, else literal.
+    """MSTR credential_profiles.password_secret_ref — exact Deno parity.
 
-    If the ref looks like an env var name but the env var is missing → error
-    (same “configured secret unavailable” behaviour as Snowflake approved refs).
+    Deno ``playwright-runtime/index.ts:509-510``::
+
+        const ref = cred.password_secret_ref || "";
+        const password = ref ? (Deno.env.get(ref) ?? ref) : "";
+
+    Any non-empty ref is looked up as an env var name; if that env var is not set the
+    ref itself is the password (literal). A set-but-empty env var yields "" (``??``
+    only falls back on undefined). Empty/None ref → None (callers use ``or ""``).
     """
     if not reference:
         return None
     get = lookup or (lambda name: os.environ.get(name))
-    if _ENV_NAME.match(reference):
-        value = get(reference)
-        if not value:
-            raise RuntimeError("Configured credential secret is unavailable")
-        return value
-    return reference
+    value = get(reference)
+    return reference if value is None else value

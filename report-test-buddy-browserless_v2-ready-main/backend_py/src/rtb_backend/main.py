@@ -9,6 +9,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from rtb_backend.artifacts.store import validate_artifact_store_config
 from rtb_backend.auth.routes_auth import router as auth_router
 from rtb_backend.auth.routes_users import router as users_router
 from rtb_backend.auth.sessions import cleanup_expired_sessions
@@ -41,6 +42,7 @@ def _cleanup_loop(stop: threading.Event) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
+    validate_artifact_store_config()  # fail fast (e.g. s3 without bucket)
     init_engine(settings)
     # Startup cleanup
     try:

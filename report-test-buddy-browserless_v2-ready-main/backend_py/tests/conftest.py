@@ -17,29 +17,54 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_PY = Path(__file__).resolve().parents[1]
 DB_RDS = REPO_ROOT / "db" / "rds"
 
-# Demo/app DB stays `rtb`. Tests always use a sibling DB on the same container.
-TEST_DB_NAME = "rtb_test"
-DEFAULT_ADMIN_URL = "postgresql://rtb_app:rtb@127.0.0.1:55432/rtb"
-CONTAINER = "rtb-pg18-auth-test"
+# --- Test database guard -----------------------------------------------------
+# Tests only ever touch a database whose name ends in "_test" on a local Postgres.
+# Source: TEST_DATABASE_URL, else the default below. The app's DATABASE_URL is
+# IGNORED for choosing the test DB (option A) and is then overwritten with the test
+# URL so pydantic settings / backend_py/.env can never point a test at `rtb`.
+# pytest never starts, stops, removes or recreates the Postgres container/volume:
+# that is what destroyed the dev `rtb` data on 2026-12-14.
+DEFAULT_TEST_DATABASE_URL = "postgresql://rtb_app:rtb@127.0.0.1:55432/rtb_test"
+CONTAINER = "rtb-pg18-auth-test"  # only used for `docker cp` / `docker exec psql`
+_FORBIDDEN_DOCKER_SUBCOMMANDS = frozenset(
+    {"rm", "run", "stop", "kill", "start", "restart", "create", "volume", "compose", "down"}
+)
 
 
-def assert_safe_test_database_url(url: str, *, require_test_db: bool = False) -> None:
+def _db_name(url: str) -> str:
+    return (urlparse(url).path or "/").lstrip("/") or "postgres"
+
+
+def assert_safe_test_database_url(url: str, *, require_test_db: bool = True) -> None:
+    """Refuse anything but a local, non-tunnel Postgres DB whose name ends in _test.
+
+    ``require_test_db`` is kept for call-site compatibility; the _test rule is
+    always enforced.
+    """
+    _ = require_test_db
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     port = parsed.port or 5432
-    db = (parsed.path or "/").lstrip("/") or "postgres"
+    db = _db_name(url)
     if host not in {"localhost", "127.0.0.1"}:
         raise RuntimeError(
-            f"Refusing tests: DATABASE_URL host must be localhost/127.0.0.1, got {host!r}"
+            f"Refusing tests: database host must be localhost/127.0.0.1, got {host!r}"
         )
     if port == 5433:
         raise RuntimeError(
             "Refusing tests: port 5433 is the staging RDS SSM tunnel — use a local Postgres port"
         )
-    if require_test_db and db != TEST_DB_NAME:
+    if not db.endswith("_test"):
         raise RuntimeError(
-            f"Refusing tests/truncation: database name must be {TEST_DB_NAME!r}, got {db!r}"
+            f"Refusing tests: database name must end with '_test' (e.g. 'rtb_test'), got {db!r}"
         )
+
+
+def resolve_test_database_url(environ: dict[str, str] | None = None) -> str:
+    env = os.environ if environ is None else environ
+    url = (env.get("TEST_DATABASE_URL") or DEFAULT_TEST_DATABASE_URL).strip()
+    assert_safe_test_database_url(url)
+    return url
 
 
 def _with_db_name(url: str, db_name: str) -> str:
@@ -47,7 +72,15 @@ def _with_db_name(url: str, db_name: str) -> str:
     return urlunparse(parsed._replace(path=f"/{db_name}"))
 
 
+# Fail at import (before any connection or docker call) and pin DATABASE_URL.
+TEST_DATABASE_URL = resolve_test_database_url()
+TEST_DB_NAME = _db_name(TEST_DATABASE_URL)
+os.environ["DATABASE_URL"] = TEST_DATABASE_URL
+
+
 def _docker(args: list[str]) -> subprocess.CompletedProcess[str]:
+    if not args or args[0] in _FORBIDDEN_DOCKER_SUBCOMMANDS:
+        raise RuntimeError(f"Refusing docker {args[:1]}: tests never manage containers/volumes")
     return subprocess.run(
         ["docker", *args],
         capture_output=True,
@@ -56,69 +89,48 @@ def _docker(args: list[str]) -> subprocess.CompletedProcess[str]:
     )
 
 
-def ensure_postgres() -> str:
-    """Ensure local container is up; return URL for the isolated test database."""
-    admin_url = (os.environ.get("DATABASE_URL") or DEFAULT_ADMIN_URL).strip()
-    # Allow pointing at either /rtb or /rtb_test; we always normalize to rtb_test.
-    assert_safe_test_database_url(admin_url)
-    admin_url = _with_db_name(admin_url, "rtb")
-    test_url = _with_db_name(admin_url, TEST_DB_NAME)
-    parsed = urlparse(admin_url)
-    port = str(parsed.port or 5432)
+def _ping(url: str) -> bool:
+    try:
+        eng = create_engine(url.replace("postgresql://", "postgresql+psycopg://", 1))
+        with eng.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        eng.dispose()
+        return True
+    except Exception:
+        return False
 
-    def _ping(url: str) -> bool:
-        try:
-            eng = create_engine(url.replace("postgresql://", "postgresql+psycopg://", 1))
-            with eng.connect() as conn:
-                conn.execute(text("SELECT 1"))
-            eng.dispose()
-            return True
-        except Exception:
-            return False
 
-    if not _ping(admin_url):
-        _docker(["rm", "-f", CONTAINER])
-        run = _docker(
-            [
-                "run",
-                "-d",
-                "--name",
-                CONTAINER,
-                "-e",
-                "POSTGRES_USER=rtb_app",
-                "-e",
-                "POSTGRES_PASSWORD=rtb",
-                "-e",
-                "POSTGRES_DB=rtb",
-                "-p",
-                f"{port}:5432",
-                "public.ecr.aws/docker/library/postgres:18",
-            ]
+def ensure_postgres(url: str | None = None) -> str:
+    """Return the guarded test URL; create the _test DB if missing.
+
+    Never starts/stops/removes/recreates the container. Connects only to the
+    ``postgres`` maintenance DB (to CREATE DATABASE) and the _test DB.
+    """
+    test_url = (url or TEST_DATABASE_URL).strip()
+    assert_safe_test_database_url(test_url)
+    test_db = _db_name(test_url)
+    maint_url = _with_db_name(test_url, "postgres")
+    if not _ping(maint_url):
+        parsed = urlparse(test_url)
+        raise RuntimeError(
+            f"Postgres on {parsed.hostname}:{parsed.port or 5432} is not reachable. "
+            f"pytest will not start or recreate it. Start it yourself: "
+            f"docker start {CONTAINER}"
         )
-        if run.returncode != 0:
-            raise RuntimeError(f"Failed to start postgres:18: {run.stderr}")
-        for _ in range(60):
-            time.sleep(1)
-            if _ping(admin_url):
-                break
-        else:
-            raise RuntimeError("Postgres container did not become ready")
-
-    # Create isolated test DB (never truncate demo `rtb`).
     eng = create_engine(
-        admin_url.replace("postgresql://", "postgresql+psycopg://", 1),
+        maint_url.replace("postgresql://", "postgresql+psycopg://", 1),
         isolation_level="AUTOCOMMIT",
     )
-    with eng.connect() as conn:
-        exists = conn.execute(
-            text("SELECT 1 FROM pg_database WHERE datname = :n"),
-            {"n": TEST_DB_NAME},
-        ).first()
-        if not exists:
-            conn.execute(text(f'CREATE DATABASE "{TEST_DB_NAME}" OWNER rtb_app'))
-    eng.dispose()
-
-    assert_safe_test_database_url(test_url, require_test_db=True)
+    try:
+        with eng.connect() as conn:
+            exists = conn.execute(
+                text("SELECT 1 FROM pg_database WHERE datname = :n"), {"n": test_db}
+            ).first()
+            if not exists:
+                conn.execute(text(f'CREATE DATABASE "{test_db}"'))
+    finally:
+        eng.dispose()
+    assert_safe_test_database_url(test_url)
     return test_url
 
 
@@ -149,6 +161,7 @@ def _psql_file(sql_path: Path, db_name: str = TEST_DB_NAME) -> None:
 
 def load_baseline_schema(url: str) -> None:
     assert_safe_test_database_url(url, require_test_db=True)
+    test_db = _db_name(url)
     reset = _docker(
         [
             "exec",
@@ -160,7 +173,7 @@ def load_baseline_schema(url: str) -> None:
             "-U",
             "rtb_app",
             "-d",
-            TEST_DB_NAME,
+            test_db,
             "-c",
             "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public; "
             "GRANT ALL ON SCHEMA public TO rtb_app; GRANT ALL ON SCHEMA public TO public;",
@@ -178,7 +191,7 @@ def load_baseline_schema(url: str) -> None:
         "02_schema_from_live.sql",
         "05_post_load_constraints.sql",
     ):
-        _psql_file(DB_RDS / name, TEST_DB_NAME)
+        _psql_file(DB_RDS / name, test_db)
 
     env = os.environ.copy()
     env["DATABASE_URL"] = url

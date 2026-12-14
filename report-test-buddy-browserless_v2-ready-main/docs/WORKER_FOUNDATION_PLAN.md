@@ -145,6 +145,20 @@ Distinct from `#1 db-smoke` → `GET /api/v1/health/db` (DB only, ECS health).
 - `BROWSERLESS_HOST`, `BROWSERLESS_TOKEN`, optional `BROWSERLESS_TIMEOUT_MS`, `BROWSERLESS_CONCURRENT` / `ORCHESTRATE_CONCURRENCY`
 - Cookie/session secrets already used by BFF (existing names)
 
+**Artifact store (S3) — set identically on API and worker tasks:**
+
+| Env var | ECS value | Notes |
+|---|---|---|
+| `ARTIFACT_BACKEND` | `s3` | Default `filesystem` (local only — disk is not shared on ECS) |
+| `ARTIFACT_S3_BUCKET` | `<your-artifact-bucket>` | **Required** — API/worker refuse to start without it |
+| `ARTIFACT_S3_REGION` | `<aws-region>` | Default `us-east-1` |
+| `ARTIFACT_S3_ENDPOINT` | *unset* | Unset → real AWS regional endpoint. Set only for local S3 emulators |
+| `ARTIFACT_S3_ACCESS_KEY` / `ARTIFACT_S3_SECRET_KEY` | *unset* | Unset → default credential chain (**ECS task role**). Set both or neither |
+
+In `s3` mode there are no MinIO fallbacks (`MINIO_*`, `127.0.0.1:9000`, `minioadmin`, `rtb-artifacts`). Startup logs only `backend`, `bucket`, `region`.
+Key prefixes written: `runs/` (screenshots) and `job-code/` (ephemeral script bodies) — must match the bucket's 1-day lifecycle rules.
+Task role needs `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject` on `arn:aws:s3:::<bucket>/runs/*` and `/job-code/*` (+ `kms:GenerateDataKey`/`kms:Decrypt` if SSE-KMS).
+
 **Proxy / TLS (Bayer):** `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` (include Magentic + Browserless hosts as needed); mount **Bayer root CA** / `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` if corp TLS inspection applies.
 
 Do **not** set `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` on Python tasks.

@@ -47,6 +47,13 @@ from rtb_backend.jobs.service import heartbeat_job, run_gate_for_job, update_job
 from rtb_backend.jobs.warehouse_sql import run_warehouse_sql
 from rtb_backend.scenarios.filters_service import list_filter_matrix
 from rtb_backend.scenarios.script_service import REF_CODE_KEY, pick_canonical_script
+from rtb_backend.orchestrate.warehouse_parity import (
+    build_where,
+    comparison_kpi_labels,
+    kpi_aliases,
+    map_sql_to_expected,
+    report_kpi_labels,
+)
 
 _log = logging.getLogger("rtb.jobs.orchestrate_exec")
 
@@ -180,6 +187,44 @@ def _scenario_meta(db, scenario_id: str) -> dict[str, Any]:
         {"sid": scenario_id},
     ).mappings().first()
     return dict(row) if row else {}
+
+
+def _key_map_for_report(db, report_id: str | None) -> list[dict[str, Any]]:
+    """Deno index.ts:1395-1396 — scenario_filter_key_map by report_id."""
+    if not report_id:
+        return []
+    return [
+        dict(r)
+        for r in db.execute(
+            text(
+                """
+                SELECT fe_label, be_column
+                FROM public.scenario_filter_key_map
+                WHERE report_id = CAST(:rid AS uuid)
+                """
+            ),
+            {"rid": report_id},
+        ).mappings().all()
+    ]
+
+
+def _report_kpi_config(db, report_id: str | None) -> Any:
+    if not report_id:
+        return None
+    return db.execute(
+        text("SELECT kpi_config FROM public.reports WHERE id = CAST(:rid AS uuid)"),
+        {"rid": report_id},
+    ).scalar()
+
+
+def _assertion_spec(script: dict[str, Any] | None) -> dict[str, Any]:
+    spec = (script or {}).get("assertion_spec") or {}
+    if isinstance(spec, str):
+        try:
+            spec = json.loads(spec)
+        except json.JSONDecodeError:
+            spec = {}
+    return spec if isinstance(spec, dict) else {}
 
 
 def _combos_for_scenario(
@@ -503,6 +548,11 @@ def _build_expected_for_combo(
     scen_type: str,
     sql_tpl: str | None,
     ref_payload: dict[str, Any] | None,
+    key_map: list[dict[str, Any]] | None = None,
+    has_combos: bool = False,
+    comparison_labels: list[str] | None = None,
+    aliases: dict[str, str] | None = None,
+    scraped: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
     """Returns (expected_vals, sql_meta, sql_row). Own DB session for warehouse."""
     label = combo.get("label")
@@ -517,41 +567,62 @@ def _build_expected_for_combo(
         return expected_vals, sql_meta, expected_vals or None
 
     if sql_tpl:
+        # Deno agent-orchestrate/index.ts:2277-2279 — WHERE from FE↔BE key map
+        # (only "Total" skipped), only when the scenario has filter combinations.
+        built = (
+            build_where(combo.get("filters") or {}, key_map or [])
+            if has_combos
+            else {"where": "", "pairs": [], "missing": []}
+        )
+        if built["missing"]:
+            # index.ts:2280-2313 — fail this combo without running SQL.
+            sql_meta = {
+                "source": "warehouse",
+                "ok": False,
+                "error": "missing_filter_mapping",
+                "missing_keys": built["missing"],
+                "where_clause": None,
+                "ran_without_filters": not has_combos,
+            }
+            return {}, sql_meta, None
         db = session_scope()
         try:
+            # index.ts:2315-2321 — run-warehouse-sql payload (no `filters`).
             wh = run_warehouse_sql(
                 db,
                 scenario_id=scenario_id,
                 sql_template_id=sql_tpl,
-                filters=combo.get("filters") if isinstance(combo.get("filters"), dict) else None,
+                where_clause=built["where"] or None,
+                filter_pairs=built["pairs"],
                 limit=5,
             )
         except Exception:
             wh = {"ok": False, "error": "warehouse_failed"}
         finally:
             db.close()
-        # Deno L2322–2331: meta only — no resolved_sql in test_results
+        # index.ts:2322-2331: meta only — no resolved_sql in test_results.
+        rows = wh.get("rows") if isinstance(wh.get("rows"), list) else []
         sql_meta = {
             "source": "warehouse",
-            "ok": bool(wh.get("ok")),
-            "error": wh.get("error"),
-            "where_clause": None,
-            "missing_keys": wh.get("missing_keys"),
-            "row_count": wh.get("row_count"),
             "connector": wh.get("connector"),
-            "ran_without_filters": not bool(combo.get("filters")),
+            "where_clause": built["where"] or None,
+            "missing_keys": built["missing"],
+            "ok": wh.get("ok"),
+            "error": wh.get("error"),
+            "row_count": wh.get("row_count") if wh.get("row_count") is not None else len(rows),
+            "ran_without_filters": not has_combos,
         }
-        rows = wh.get("rows") if isinstance(wh.get("rows"), list) else []
-        expected_vals: dict[str, Any] = {}
-        sql_row = None
-        if rows and isinstance(rows[0], dict):
-            sql_row = rows[0]
-            expected_vals = {
-                k: v for k, v in rows[0].items() if not str(k).startswith("__")
-            }
-        elif wh.get("scalar") is not None:
-            expected_vals = {"scalar": wh["scalar"]}
-            sql_row = {"scalar": wh["scalar"]}
+        cols = wh.get("columns") if isinstance(wh.get("columns"), list) else []
+        sql_row = rows[0] if rows and isinstance(rows[0], dict) else None
+        # index.ts:2333-2374 — expected keyed by comparison KPI label.
+        expected_vals = map_sql_to_expected(
+            comparison_labels=comparison_labels or [],
+            scraped=scraped or {},
+            aliases=aliases or {},
+            columns=cols,
+            rows=[r for r in rows if isinstance(r, dict)],
+            scalar=wh.get("scalar"),
+        )
         return expected_vals, sql_meta, sql_row
 
     return {}, {"source": "none", "ok": True}, None
@@ -924,6 +995,13 @@ def _handle_orchestrate_scenario_inner(job: dict) -> tuple[str, str | None, str 
             sql_tpl = str(script["sql_template_id"])
         elif meta.get("default_sql_template_id"):
             sql_tpl = str(meta["default_sql_template_id"])
+        # Deno index.ts:1390-1396, 1483-1520 — key map + comparison KPI labels.
+        key_map = _key_map_for_report(db, meta.get("report_id"))
+        cmp_labels = comparison_kpi_labels(
+            _assertion_spec(script),
+            report_kpi_labels(_report_kpi_config(db, meta.get("report_id"))),
+        )
+        cmp_aliases = kpi_aliases(_assertion_spec(script))
 
         update_job_progress(
             db,
@@ -943,6 +1021,8 @@ def _handle_orchestrate_scenario_inner(job: dict) -> tuple[str, str | None, str 
         return "failed", None, "job_hard_cap"
 
     runner: ScriptRunner = pw._RUNNER_OVERRIDE or FunctionRunner()
+    # Deno index.ts:1537 hasCombos — Python uses a {"id": None} placeholder when empty.
+    has_combos = any(c.get("id") is not None for c in combos)
     full_matrix = [
         {"id": c.get("id"), "label": c.get("label"), "filters": c.get("filters") or {}}
         for c in combos
@@ -1085,15 +1165,35 @@ def _handle_orchestrate_scenario_inner(job: dict) -> tuple[str, str | None, str 
 
         # Build expected+status per combo (warehouse can fail per-combo — O7)
         def _one(c: dict[str, Any]) -> dict[str, Any]:
+            actual_vals = _pick_combo_kpis(main_payload, c)
             expected_vals, sql_meta, sql_row = _build_expected_for_combo(
                 scenario_id=scenario_id,
                 combo=c,
                 scen_type=scen_type,
                 sql_tpl=sql_tpl,
                 ref_payload=ref_payload if need_ref else None,
+                key_map=key_map,
+                has_combos=has_combos,
+                comparison_labels=cmp_labels,
+                aliases=cmp_aliases,
+                scraped=actual_vals,
             )
-            actual_vals = _pick_combo_kpis(main_payload, c)
             source = sql_meta.get("source") or "none"
+            actual_error = None
+            if sql_meta.get("error") == "missing_filter_mapping":
+                # Deno index.ts:2280-2313 — mapping failure row, SQL not run.
+                missing = list(sql_meta.get("missing_keys") or [])
+                return {
+                    "combo": c,
+                    "status": "fail",
+                    "expected_vals": {},
+                    "actual_vals": actual_vals,
+                    "sql_meta": sql_meta,
+                    "sql_row": None,
+                    "diff": {"error": "missing_filter_mapping", "missing_keys": missing},
+                    "source": source,
+                    "actual_error": f"Missing FE-to-BE filter mapping for: {', '.join(missing)}",
+                }
             if (
                 source in ("warehouse", "reference_script")
                 and sql_meta.get("ok") is False
@@ -1106,6 +1206,15 @@ def _handle_orchestrate_scenario_inner(job: dict) -> tuple[str, str | None, str 
                 status, diff_map = _compare_with_op(
                     actual_vals, expected_vals, comparator=comparator if need_ref else None
                 )
+                if source == "warehouse":
+                    # Deno index.ts:2650-2672 — a KPI whose expected value is null
+                    # fails ("no_expected_value"); the shared Python comparator skips it.
+                    null_labels = [k for k, v in expected_vals.items() if v is None]
+                    if null_labels:
+                        status = "fail"
+                        diff_map = dict(diff_map or {})
+                        for k in null_labels:
+                            diff_map[k] = {"expected": None, "error": "no_expected_value"}
             return {
                 "combo": c,
                 "status": status,
@@ -1115,6 +1224,7 @@ def _handle_orchestrate_scenario_inner(job: dict) -> tuple[str, str | None, str 
                 "sql_row": sql_row,
                 "diff": diff_map,
                 "source": source,
+                "actual_error": actual_error,
             }
 
         built: list[dict[str, Any]] = []
@@ -1153,7 +1263,7 @@ def _handle_orchestrate_scenario_inner(job: dict) -> tuple[str, str | None, str 
                     "values": row["actual_vals"],
                     "requested_filters": c.get("filters") or {},
                     "filters_applied": c.get("filters") or {},
-                    "error": None,
+                    "error": row.get("actual_error"),
                 },
                 diff=row["diff"] or {},
                 criticality=None if passed else crit,

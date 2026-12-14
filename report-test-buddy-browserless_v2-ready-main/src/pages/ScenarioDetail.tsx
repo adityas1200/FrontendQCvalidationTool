@@ -3656,7 +3656,7 @@ async function persistWarehouseExpected(opts: {
   const targets = combos?.length ? combos : [null];
   for (let i = 0; i < targets.length; i++) {
     const c = targets[i];
-    const label = c ? comboPersistLabel(c, i) : storedPropFilterLabel(runRows[0]);
+    const label = c ? comboPersistLabel(c, i) : storedRowFilterLabel(runRows[0]);
     const sqlRes = c ? sqlByCombo?.[c.id] : sqlResult;
     if (!sqlRes?.ok) continue;
     const existing = c ? matchStoredComboRow(runRows, c, i, label) : runRows[0];

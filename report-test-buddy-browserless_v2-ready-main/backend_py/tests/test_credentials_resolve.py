@@ -58,10 +58,28 @@ def test_mstr_env_name_ok():
     assert resolve_mstr_secret("MSTR_PASS", lookup) == "mstr-from-env"
 
 
-def test_mstr_env_name_missing_raises():
-    """L6: env-name pattern but env var missing → unavailable (not silent literal)."""
-    with pytest.raises(RuntimeError, match="unavailable"):
-        resolve_mstr_secret("MSTR_PASS", lambda _n: None)
+def test_mstr_env_name_missing_falls_back_to_literal():
+    """Deno playwright-runtime/index.ts:510 — Deno.env.get(ref) ?? ref: an env-name-looking
+    ref with no such env var is used as the literal password (no error)."""
+    assert resolve_mstr_secret("MSTR_PASS", lambda _n: None) == "MSTR_PASS"
+
+
+def test_mstr_env_set_but_empty_returns_empty():
+    """`??` only falls back on undefined: a set-but-empty env var gives "" (Deno parity)."""
+    assert resolve_mstr_secret("MSTR_PASS", lambda n: {"MSTR_PASS": ""}.get(n)) == ""
+
+
+def test_mstr_any_ref_is_looked_up_first():
+    """Deno looks up every non-empty ref, not only UPPER_CASE names."""
+    lookup = lambda n: {"lower-case-ref": "from-env"}.get(n)
+    assert resolve_mstr_secret("lower-case-ref", lookup) == "from-env"
+
+
+def test_mstr_default_lookup_uses_process_env(monkeypatch):
+    monkeypatch.delenv("RTB_TEST_MSTR_PASS_UNSET", raising=False)
+    assert resolve_mstr_secret("RTB_TEST_MSTR_PASS_UNSET") == "RTB_TEST_MSTR_PASS_UNSET"
+    monkeypatch.setenv("RTB_TEST_MSTR_PASS_SET", "fake-secret")
+    assert resolve_mstr_secret("RTB_TEST_MSTR_PASS_SET") == "fake-secret"
 
 
 def test_mstr_literal_password():

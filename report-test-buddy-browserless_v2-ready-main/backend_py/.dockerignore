@@ -1,0 +1,19 @@
+# Never bake secrets or local state into the image.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.venv
+venv
+.data
+.auth-sessions
+.pytest_cache
+**/__pycache__
+**/*.pyc
+*.egg-info
+build
+dist
+tests
+# docker/certs/*.crt IS sent to the build on purpose (optional build-time CA for pip;
+# deleted in the same layer). alembic/ and alembic.ini are intentionally NOT ignored.

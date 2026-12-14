@@ -619,12 +619,28 @@ def test_warehouse_error_one_combo_continues(app_client, database_url, monkeypat
         _MatrixRunner({c1: {"revenue": 100}, c2: {"revenue": 200}})
     )
 
+    # Deno parity (agent-orchestrate/index.ts:2277-2321): WHERE/filter_pairs come
+    # from the report's FE↔BE key map; a combo with an unmapped filter fails.
+    eng = _sa(database_url)
+    with eng.begin() as conn:
+        conn.execute(
+            text(
+                """
+                INSERT INTO public.scenario_filter_key_map (id, report_id, fe_label, be_column)
+                VALUES (gen_random_uuid(), CAST(:rid AS uuid), 'Region', 'REGION')
+                """
+            ),
+            {"rid": tree["rid"]},
+        )
+    eng.dispose()
+
     def _fake_wh(db, **kwargs):
-        filters = kwargs.get("filters") or {}
-        if filters.get("Region") == "EU":
+        pairs = {p["be"]: p["value"] for p in kwargs.get("filter_pairs") or []}
+        if pairs.get("REGION") == "EU":
             return {"ok": False, "error": "network_failed", "connector": "fake"}
         return {
             "ok": True,
+            "columns": ["revenue"],
             "rows": [{"revenue": 100}],
             "row_count": 1,
             "connector": "fake",
