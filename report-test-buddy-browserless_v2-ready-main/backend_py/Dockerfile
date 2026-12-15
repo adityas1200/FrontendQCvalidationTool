@@ -19,8 +19,10 @@ ARG NO_PROXY=127.0.0.1,localhost
 ARG http_proxy
 ARG https_proxy
 ARG no_proxy=127.0.0.1,localhost
-# Optional corporate root CA (PEM) in docker/certs/, used ONLY for pip at build time.
+# Optional corporate root CA (PEM) in docker/certs/, used ONLY at build time (pip + RDS CA download).
 ARG CORP_CA_FILE=bayer-proxy-root-ca.crt
+# AWS RDS CA bundle, downloaded at build time (through the proxy args) and verified.
+ARG RDS_CA_URL=https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -33,6 +35,7 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY src ./src
 COPY docker/certs /tmp/certs
+COPY docker/fetch_rds_ca.py /tmp/fetch_rds_ca.py
 RUN set -eu; \
     if [ -f "/tmp/certs/${CORP_CA_FILE}" ]; then \
       python -c "import certifi,sys;sys.stdout.write(open(certifi.where()).read())" > /tmp/pip-ca.pem 2>/dev/null \
@@ -42,8 +45,13 @@ RUN set -eu; \
       echo "pip: using corporate CA ${CORP_CA_FILE} (build-time only)"; \
     fi; \
     pip install --no-compile . ; \
+    python /tmp/fetch_rds_ca.py "${RDS_CA_URL}" /etc/ssl/certs/rds-global-bundle.pem; \
     rm -rf build src/*.egg-info; \
-    rm -rf /tmp/certs /tmp/pip-ca.pem
+    rm -rf /tmp/certs /tmp/pip-ca.pem /tmp/fetch_rds_ca.py
+
+# libpq sslrootcert for RDS (db.py: remote host -> sslmode=verify-full + this file).
+# Override at run time only if the bundle lives elsewhere.
+ENV RDS_CA_BUNDLE=/etc/ssl/certs/rds-global-bundle.pem
 
 # Migrations stay in the image so they can be run from it later.
 COPY alembic.ini ./

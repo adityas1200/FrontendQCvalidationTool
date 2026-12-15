@@ -7,6 +7,8 @@ from pathlib import Path
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
+from rtb_backend.db import assert_not_supabase_database_url, connect_args_for
+
 config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
@@ -38,11 +40,15 @@ def run_migrations_offline() -> None:
 
 def run_migrations_online() -> None:
     configuration = config.get_section(config.config_ini_section) or {}
+    raw_url = (os.environ.get("DATABASE_URL") or "").strip()
+    assert_not_supabase_database_url(raw_url)
     configuration["sqlalchemy.url"] = get_url()
     connectable = engine_from_config(
         configuration,
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        # Same libpq TLS options as the app engine (verify-full + RDS CA for RDS hosts).
+        connect_args=connect_args_for(raw_url, os.environ.get("RDS_CA_BUNDLE")),
     )
     with connectable.connect() as connection:
         context.configure(connection=connection)

@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import ssl
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -29,16 +28,23 @@ def sqlalchemy_url(database_url: str) -> str:
     return url
 
 
-def build_connect_args(settings: Settings) -> dict[str, Any]:
-    """TLS: verify-full for RDS hosts; verify-ca (CA trust, no hostname) for loopback tunnel."""
-    parsed = urlparse(settings.database_url)
-    host = parsed.hostname or ""
-    ca = (settings.rds_ca_bundle or "").strip()
-    args: dict[str, Any] = {}
+def connect_args_for(database_url: str, rds_ca_bundle: str | None) -> dict[str, Any]:
+    """libpq TLS options for psycopg 3 (passed to ``psycopg.connect`` via SQLAlchemy).
+
+    Only real libpq keywords — psycopg/libpq reject anything else at connect time
+    (e.g. asyncpg's ``sslcontext`` → ``invalid connection option "sslcontext"``).
+
+    * remote host (RDS): ``sslmode=verify-full`` + ``sslrootcert=<RDS_CA_BUNDLE>`` (required)
+    * loopback + bundle (SSM tunnel; cert names the RDS host, not 127.0.0.1):
+      ``sslmode=verify-ca`` + ``sslrootcert``
+    * loopback without bundle (local test container, no TLS): no options (unchanged)
+    """
+    host = urlparse((database_url or "").strip()).hostname or ""
+    ca = (rds_ca_bundle or "").strip()
 
     # Local test containers often run without TLS.
     if _is_loopback(host) and not ca:
-        return args
+        return {}
 
     if not ca:
         raise RuntimeError(
@@ -48,18 +54,15 @@ def build_connect_args(settings: Settings) -> dict[str, Any]:
     if not ca_path.is_file():
         raise RuntimeError(f"RDS_CA_BUNDLE file not found: {ca}")
 
-    ctx = ssl.create_default_context(cafile=str(ca_path))
-    ctx.verify_mode = ssl.CERT_REQUIRED
-    if _is_loopback(host):
-        # SSM tunnel: cert is for RDS hostname, presented on 127.0.0.1
-        ctx.check_hostname = False
-    else:
-        ctx.check_hostname = True
-    args["sslmode"] = "verify-ca" if _is_loopback(host) else "verify-full"
-    args["sslrootcert"] = str(ca_path)
-    # Also pass SSLContext for psycopg3
-    args["sslcontext"] = ctx
-    return args
+    return {
+        "sslmode": "verify-ca" if _is_loopback(host) else "verify-full",
+        "sslrootcert": str(ca_path),
+    }
+
+
+def build_connect_args(settings: Settings) -> dict[str, Any]:
+    """TLS connect args for the app engine (API, worker, CLI). See ``connect_args_for``."""
+    return connect_args_for(settings.database_url, settings.rds_ca_bundle)
 
 
 def assert_not_supabase_database_url(database_url: str) -> None:
@@ -86,14 +89,14 @@ def init_engine(settings: Settings | None = None, *, min_pool_size: int | None =
         raise RuntimeError("DATABASE_URL is required")
     assert_not_supabase_database_url(settings.database_url)
     url = sqlalchemy_url(settings.database_url)
-    connect_args = build_connect_args(settings)
-    # Avoid duplicate sslmode in URL conflicting with connect_args
+    # sslmode MUST be passed: without it libpq defaults to sslmode=prefer, which ignores
+    # sslrootcert and does not verify the server. connect_args override any URL ?sslmode=.
     _engine = create_engine(
         url,
         pool_size=max(settings.pg_pool_size, min_pool_size or 0),
         max_overflow=settings.pg_max_overflow,
         pool_pre_ping=True,
-        connect_args={k: v for k, v in connect_args.items() if k != "sslmode"},
+        connect_args=build_connect_args(settings),
     )
     _SessionLocal = sessionmaker(bind=_engine, autoflush=False, autocommit=False)
     return _engine
