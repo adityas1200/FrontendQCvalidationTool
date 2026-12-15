@@ -25,6 +25,7 @@ from rtb_backend.browserless.timeouts import playwright_job_hard_cap_s
 from rtb_backend.browserless.wrap import prepare_wrapped_script
 from rtb_backend.db import session_scope
 from rtb_backend.errors import ApiError
+from rtb_backend.json_codec import json_dumps
 from rtb_backend.jobs.orchestrate import (
     _enqueue_scenario_children,
     _list_scenario_ids_for_report,
@@ -120,7 +121,7 @@ def mark_login_blocked(db, run_id: str, cred_profile_id: str | None) -> None:
             WHERE id = CAST(:id AS uuid)
             """
         ),
-        {"id": run_id, "sum": json.dumps(summary)},
+        {"id": run_id, "sum": json_dumps(summary)},
     )
 
 
@@ -287,9 +288,9 @@ def _insert_test_result(
             "rid": run_id,
             "sid": scenario_id,
             "st": status,
-            "exp": json.dumps(expected),
-            "act": json.dumps(actual),
-            "diff": json.dumps(diff) if diff is not None else None,
+            "exp": json_dumps(expected),
+            "act": json_dumps(actual),
+            "diff": json_dumps(diff) if diff is not None else None,
             "crit": criticality,
             "sev": severity,
             "rank": rank_score,
@@ -508,7 +509,7 @@ def handle_orchestrate_report_exec(job: dict) -> tuple[str, str | None, str | No
             {
                 "sid": str(report_id),
                 "trig": trig,
-                "sum": json.dumps(summary),
+                "sum": json_dumps(summary),
             },
         ).mappings().first()
         child_run_id = child["id"]
@@ -696,7 +697,7 @@ def _ensure_reference_code(
                 ),
                 {
                     "id": str(script["id"]),
-                    "patch": json.dumps(
+                    "patch": json_dumps(
                         {REF_CODE_KEY: ref_code, "__reference_generated_by": "url_swap"}
                     ),
                 },
@@ -807,7 +808,7 @@ def ensure_scenario_has_rows(
                 "rid": run_id,
                 "sid": scenario_id,
                 "st": status,
-                "exp": json.dumps(
+                "exp": json_dumps(
                     {
                         "combo_id": c.get("id"),
                         "filter": c.get("label"),
@@ -816,7 +817,7 @@ def ensure_scenario_has_rows(
                         "unexecuted": True,
                     }
                 ),
-                "act": json.dumps(
+                "act": json_dumps(
                     {
                         "combo_id": c.get("id"),
                         "requested_filters": c.get("filters") or {},
@@ -829,7 +830,7 @@ def ensure_scenario_has_rows(
                         },
                     }
                 ),
-                "diff": json.dumps(
+                "diff": json_dumps(
                     {"failure_category": category, "error": detail, "unexecuted": True}
                 ),
                 "crit": crit,

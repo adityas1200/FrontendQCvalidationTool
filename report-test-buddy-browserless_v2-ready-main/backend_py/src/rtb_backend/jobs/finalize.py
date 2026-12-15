@@ -15,6 +15,8 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from rtb_backend.json_codec import json_dumps
+
 _log = logging.getLogger("rtb.jobs.finalize")
 
 _ACTIVE_JOB = ("queued", "running")
@@ -197,7 +199,7 @@ def _bump_workstream_parent(
                   AND status = 'running'
                 """
             ),
-            {"id": parent_run_id, "st": new_status, "sum": json.dumps(summary)},
+            {"id": parent_run_id, "st": new_status, "sum": json_dumps(summary)},
         )
         _log.info(
             "workstream_parent_finalized run_id=%s status=%s done=%s/%s",
@@ -216,7 +218,7 @@ def _bump_workstream_parent(
                   AND status = 'running'
                 """
             ),
-            {"id": parent_run_id, "sum": json.dumps(summary)},
+            {"id": parent_run_id, "sum": json_dumps(summary)},
         )
 
 
@@ -281,7 +283,7 @@ def finalize_run(db: Session, run_id: str | UUID | None) -> str | None:
                     WHERE id = CAST(:id AS uuid) AND status = 'running'
                     """
                 ),
-                {"id": rid, "sum": json.dumps(summary)},
+                {"id": rid, "sum": json_dumps(summary)},
             )
             return "running"
         if child_count == 0:
@@ -297,7 +299,7 @@ def finalize_run(db: Session, run_id: str | UUID | None) -> str | None:
                 ),
                 {
                     "id": rid,
-                    "sum": json.dumps(
+                    "sum": json_dumps(
                         {**summary, "in_progress": False, "pass": 0, "fail": 0, "total": 0}
                     ),
                 },
@@ -328,7 +330,7 @@ def finalize_run(db: Session, run_id: str | UUID | None) -> str | None:
                 WHERE id = CAST(:id AS uuid) AND status = 'running'
                 """
             ),
-            {"id": rid, "sum": json.dumps(summary)},
+            {"id": rid, "sum": json_dumps(summary)},
         )
         return "running"
 
@@ -366,7 +368,7 @@ def finalize_run(db: Session, run_id: str | UUID | None) -> str | None:
             RETURNING status
             """
         ),
-        {"id": rid, "st": new_status, "sum": json.dumps(summary)},
+        {"id": rid, "st": new_status, "sum": json_dumps(summary)},
     ).mappings().first()
     if not row:
         # Cancel won the race
@@ -470,7 +472,7 @@ def persist_cancelled_unexecuted(db: Session, run_id: str) -> int:
             {
                 "rid": run_id,
                 "sid": s["id"],
-                "exp": json.dumps(
+                "exp": json_dumps(
                     {
                         "source": "none",
                         "error": "cancelled",
@@ -478,10 +480,10 @@ def persist_cancelled_unexecuted(db: Session, run_id: str) -> int:
                         "values": {},
                     }
                 ),
-                "act": json.dumps(
+                "act": json_dumps(
                     {"error": "cancelled", "unexecuted": True, "values": {}}
                 ),
-                "diff": json.dumps(
+                "diff": json_dumps(
                     {"failure_category": "cancelled", "error": "cancelled"}
                 ),
                 "crit": crit,

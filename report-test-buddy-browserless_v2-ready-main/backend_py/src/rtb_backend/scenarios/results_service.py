@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from rtb_backend.auth.audit import write_admin_audit
 from rtb_backend.browserless.kpis import flatten_stored_side, status_from_kpi_maps
 from rtb_backend.errors import ApiError
+from rtb_backend.json_codec import json_dumps
 from rtb_backend.runs.sanitize import (
     allowlist_summary,
     sanitize_payload,
@@ -40,7 +41,7 @@ def _clamp(n: int, default: int, lo: int, hi: int) -> int:
 def _json_size_ok(val: Any) -> bool:
     if val is None:
         return True
-    blob = json.dumps(val, separators=(",", ":"), default=str)
+    blob = json_dumps(val, separators=(",", ":"))
     return len(blob.encode("utf-8")) <= RESULT_JSON_MAX
 
 
@@ -297,17 +298,17 @@ def sync_scenario_results(
             if not _json_size_ok(field):
                 raise ApiError(400, "invalid_input")
         actual_blob = (
-            json.dumps(row_in.actual, separators=(",", ":"), default=str)
+            json_dumps(row_in.actual, separators=(",", ":"))
             if row_in.actual is not None
             else None
         )
         expected_blob = (
-            json.dumps(row_in.expected, separators=(",", ":"), default=str)
+            json_dumps(row_in.expected, separators=(",", ":"))
             if row_in.expected is not None
             else None
         )
         diff_blob = (
-            json.dumps(row_in.diff, separators=(",", ":"), default=str)
+            json_dumps(row_in.diff, separators=(",", ":"))
             if row_in.diff is not None
             else None
         )
@@ -421,7 +422,7 @@ def sync_scenario_results(
             "id": _as_uuid(body.run_id),
             "status": new_status,
             "old_status": status,
-            "summary": json.dumps(cleaned),
+            "summary": json_dumps(cleaned),
         },
     ).mappings().first()
     if not updated_run:
@@ -561,7 +562,7 @@ def delete_scenario_result(
                     WHERE id = CAST(:run AS uuid)
                     """
                 ),
-                {"run": run_id, "status": new_status, "summary": json.dumps(summary)},
+                {"run": run_id, "status": new_status, "summary": json_dumps(summary)},
             )
 
     write_admin_audit(

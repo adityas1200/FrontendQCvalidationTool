@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from rtb_backend.errors import ApiError
+from rtb_backend.json_codec import json_dumps
 from rtb_backend.jobs.lease import (
     DEFAULT_LEASE_SECONDS,
     job_retention_days,
@@ -55,7 +56,7 @@ def enqueue_job(
 
     params = {
         "kind": kind_s,
-        "payload": json.dumps(clean),
+        "payload": json_dumps(clean),
         "dedupe": dedupe,
         "run_id": str(run_id) if run_id else None,
         "uid": str(created_by) if created_by else None,
@@ -441,7 +442,7 @@ def update_job_progress(
               AND locked_by = :w
             """
         ),
-        {"prog": json.dumps(progress or {}), "id": str(job_id), "w": worker_id},
+        {"prog": json_dumps(progress or {}), "id": str(job_id), "w": worker_id},
     )
 
 
@@ -483,7 +484,7 @@ def complete_job(
             "ref": result_ref,
             "err": error_code,
             "has_prog": progress is not None,
-            "prog": json.dumps(progress if progress is not None else {}),
+            "prog": json_dumps(progress if progress is not None else {}),
             "id": str(job_id),
             "w": worker_id,
         },

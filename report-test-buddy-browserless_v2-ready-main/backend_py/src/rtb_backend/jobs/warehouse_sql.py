@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 from rtb_backend.auth.rate_limit import SlidingWindowRateLimiter
 from rtb_backend.db import session_scope
 from rtb_backend.errors import ApiError
+from rtb_backend.json_codec import json_dumps, normalize_warehouse_result
 from rtb_backend.jobs.payload import assert_payload_ids_only
 from rtb_backend.jobs.service import enqueue_job
 from rtb_backend.warehouse.probe import (
@@ -230,7 +231,7 @@ def _cap_result(result: dict[str, Any]) -> dict[str, Any]:
         result = {**result, "rows": rows[:RESULT_ROWS_MAX], "row_count": min(
             int(result.get("row_count") or len(rows)), RESULT_ROWS_MAX
         )}
-    blob = json.dumps(result, separators=(",", ":"), default=str)
+    blob = json_dumps(result, separators=(",", ":"))
     if len(blob.encode("utf-8")) <= RESULT_BYTES_MAX:
         return result
     # Drop rows until under cap; keep meta.
@@ -241,7 +242,7 @@ def _cap_result(result: dict[str, Any]) -> dict[str, Any]:
     src_rows = result.get("rows") if isinstance(result.get("rows"), list) else []
     for row in src_rows:
         trial = {**slim, "rows": kept + [row]}
-        if len(json.dumps(trial, separators=(",", ":"), default=str).encode("utf-8")) > RESULT_BYTES_MAX:
+        if len(json_dumps(trial, separators=(",", ":")).encode("utf-8")) > RESULT_BYTES_MAX:
             break
         kept.append(row)
     slim["rows"] = kept
@@ -282,17 +283,19 @@ def _real_snowflake_query(*, params: dict[str, Any], sql: str, limit: int) -> di
         cur.execute(sql)
         colnames = [d[0] for d in (cur.description or [])]
         fetched = cur.fetchmany(limit)
-        rows = [dict(zip(colnames, r)) for r in fetched]
+        # Snowflake connector values (Decimal/date/datetime) differ from Deno REST
+        # rowset JSON. Normalize at the connector boundary before any result path sees them.
+        rows = [normalize_warehouse_result(dict(zip(colnames, r))) for r in fetched]
         scalar = None
         if len(rows) == 1 and len(colnames) == 1:
             scalar = rows[0].get(colnames[0])
-        return {
+        return normalize_warehouse_result({
             "ok": True,
             "columns": colnames,
             "rows": rows,
             "row_count": len(rows),
             "scalar": scalar,
-        }
+        })
     except Exception:
         _log.info("warehouse_sql_query_failed")
         return {"ok": False, "error": "network_failed"}
@@ -428,7 +431,8 @@ def run_warehouse_sql(
         "rows": qres.get("rows") or [],
         "scalar": qres.get("scalar"),
     }
-    return _cap_result(out)
+    # Overrides used by tests/manual paths can also carry connector-native values.
+    return _cap_result(normalize_warehouse_result(out))
 
 
 def handle_warehouse_sql(job: dict) -> tuple[str, str | None, str | None]:
@@ -463,10 +467,10 @@ def handle_warehouse_sql(job: dict) -> tuple[str, str | None, str | None]:
             return "failed", None, e.error
 
         # Soft warehouse shape lives on the job result (never log contents).
-        ref = json.dumps(result, separators=(",", ":"), default=str)
+        ref = json_dumps(result, separators=(",", ":"))
         if len(ref.encode("utf-8")) > RESULT_BYTES_MAX:
             result = _cap_result(result)
-            ref = json.dumps(result, separators=(",", ":"), default=str)
+            ref = json_dumps(result, separators=(",", ":"))
             if len(ref.encode("utf-8")) > RESULT_BYTES_MAX:
                 ref = json.dumps(
                     {

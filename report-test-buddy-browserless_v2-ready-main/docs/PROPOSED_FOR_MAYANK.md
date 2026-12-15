@@ -58,6 +58,40 @@ work in Supabase mode. See also `docs/FEATURE_REMOVAL_PLAN.md`.
 | First-admin screen | `bootstrap-admin` | `Auth.tsx` (`showBootstrap && !rtb`) | CLI `python -m rtb_backend create-admin` | **Approved by Mayank 2026-12-14** |
 | agent-scrape | `agent-scrape` | no caller anywhere (frontend, Deno or Python) | none needed; the "scrape" row in Settings → agent models is unused config | **Approved by Mayank 2026-12-14** |
 
+## Python/Deno parity gaps — not implemented
+
+### Snowflake DATE/TIMESTAMP result format is unverified
+
+**Status:** not implemented; Python uses ISO text at the connector boundary.
+
+Deno uses two Snowflake HTTP paths in `run-warehouse-sql/index.ts`:
+
+- OAuth: `POST /api/v2/statements` (lines 173–205);
+- password session: `POST /queries/v1/query-request` (lines 207–249).
+
+Neither request sets `resultFormat`, `DATE_OUTPUT_FORMAT`, `TIME_OUTPUT_FORMAT`,
+`TIMESTAMP_*_OUTPUT_FORMAT`, or session parameters. Deno reads `rowType` only for column
+names, and assigns the `data` / `rowset` array values straight into `rows` (252–260). Therefore
+this repository does not prove whether Snowflake returns DATE as formatted text or epoch days,
+nor whether TIMESTAMP_NTZ is formatted text or epoch seconds in the deployed session.
+
+Python's Snowflake connector yields native `date` / `datetime`; RTB converts those to ISO text
+until a recorded Deno/Snowflake payload establishes the exact format. This affects raw
+`expected.row` / SQL job result display values; configured date comparison still receives text.
+
+### Result timing persistence is absent in Python
+
+Deno stores `actual.timing = scenarioTiming.snapshot(...)` on normal and failure result rows
+(`agent-orchestrate/index.ts:1982,2154,2824`). Python has no timing collector or result timing
+write, so Run Timing shows "no timing data saved" for Python-orchestrated runs.
+
+### Result finalization/counting differs from Deno
+
+Deno derives totals from persisted payload execution outcomes and leaves a run `running` while
+there are pending rows (`agent-orchestrate/index.ts:2941–2962`). Python recounts raw
+`test_results.status` values and turns pending rows with no active jobs into `failed`
+(`jobs/finalize.py:45–88,335–340`). This is not changed in this round.
+
 ## External triggers — deferred
 
 **Status:** deferred, kept removed in RTB mode. The Settings tab is hidden

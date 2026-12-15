@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 from uuid import uuid4
+
+import pytest
 
 from sqlalchemy import create_engine, text
 
@@ -598,6 +601,60 @@ def test_multi_combo_one_browserless_call(app_client, database_url, monkeypatch)
         ).scalar()
     eng.dispose()
     assert n == 2
+
+
+@pytest.mark.parametrize(
+    ("browser_value", "sql_value", "tolerance", "expected_status"),
+    [
+        (100, Decimal("100.00"), 0, "pass"),
+        (110, Decimal("100.00"), 5, "fail"),
+    ],
+)
+def test_warehouse_decimal_persists_rest_text_and_compares_like_deno(
+    app_client, database_url, monkeypatch, browser_value, sql_value, tolerance, expected_status
+):
+    """Real orchestrate persistence path with a Snowflake-like Decimal result.
+
+    Deno stores raw SQL values as REST text, then maps configured numeric KPIs through
+    `toNum()` and compares using percentage tolerance. Python must do the same.
+    """
+    monkeypatch.setenv("BROWSERLESS_TOKEN", "tok")
+    insert_user(database_url, email=f"decimal-{browser_value}-{tolerance}@example.com", password="UserPassword!!!!!")
+    tree = _seed_report(database_url, scenarios=1, with_script=True, sql_template=True)
+    assert login(app_client, f"decimal-{browser_value}-{tolerance}@example.com", "UserPassword!!!!!").status_code == 200
+    eng = _sa(database_url)
+    with eng.begin() as conn:
+        conn.execute(
+            text("UPDATE public.scripts SET assertion_spec = CAST(:spec AS jsonb) WHERE scenario_id = CAST(:sid AS uuid)"),
+            {"sid": tree["sids"][0], "spec": json.dumps({"kpi_tolerances": {"revenue": {"value": tolerance, "unit": "pct", "op": "eq"}}})},
+        )
+    eng.dispose()
+    set_playwright_runner_override(_CountingRunner({"data": {"ok": True, "result": {"kpis": {"revenue": browser_value}}}}))
+
+    def _fake_wh(_db, **_kwargs):
+        # This mirrors run_warehouse_sql after its connector-boundary normalizer.
+        raw = format(sql_value, "f")
+        return {"ok": True, "columns": ["revenue"], "rows": [{"revenue": raw}], "row_count": 1, "scalar": raw, "connector": "fake"}
+
+    monkeypatch.setattr("rtb_backend.jobs.orchestrate_exec.run_warehouse_sql", _fake_wh)
+    run_id = app_client.post(
+        "/api/v1/orchestrate", headers=CSRF,
+        json={"scope_type": "scenario", "scope_id": tree["sids"][0]},
+    ).json()["run_id"]
+    assert run_worker_once(worker_id="w-decimal", run_housekeeping=False)
+
+    eng = _sa(database_url)
+    with eng.connect() as conn:
+        row = conn.execute(text("SELECT status, expected FROM public.test_results WHERE run_id = CAST(:r AS uuid)"), {"r": run_id}).mappings().one()
+        run = conn.execute(text("SELECT status, summary FROM public.runs WHERE id = CAST(:r AS uuid)"), {"r": run_id}).mappings().one()
+    eng.dispose()
+    expected = _j(row["expected"])
+    assert row["status"] == expected_status
+    assert expected["row"]["revenue"] == format(sql_value, "f")
+    assert expected["values"]["revenue"] == float(sql_value)
+    # Current persisted lifecycle matches the existing Python finalizer; timing/finalization
+    # parity differences are documented only in PROPOSED_FOR_MAYANK.md in this round.
+    assert run["status"] == ("completed" if expected_status == "pass" else "failed")
 
 
 def test_warehouse_error_one_combo_continues(app_client, database_url, monkeypatch):

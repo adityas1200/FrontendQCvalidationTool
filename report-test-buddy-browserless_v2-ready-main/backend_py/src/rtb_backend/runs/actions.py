@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from rtb_backend.auth.audit import write_admin_audit
 from rtb_backend.errors import ApiError
+from rtb_backend.json_codec import json_dumps
 from rtb_backend.runs.sanitize import allowlist_summary
 
 # Live demo/seed statuses: pending, running, completed, failed, cancelled.
@@ -142,7 +143,7 @@ def cancel_run(
         ),
         {
             "id": str(run_id),
-            "sum": json.dumps(merge),
+            "sum": json_dumps(merge),
             "statuses": list(CANCELABLE_STATUSES),
         },
     ).mappings().first()

@@ -5,16 +5,12 @@ import logging
 import os
 import sys
 
+from rtb_backend.logging_config import configure_worker_logging
+
 
 def _configure_worker_logging() -> None:
-    # Without this the worker's INFO lines (worker_start/worker_stop) are dropped
-    # by Python's default WARNING level and the process looks silent.
-    logging.basicConfig(
-        level=logging.INFO,
-        stream=sys.stdout,
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-    )
-
+    """Backward-compatible wrapper for the shared worker logging configuration."""
+    configure_worker_logging()
 
 def run_worker_cli(argv: list[str]) -> int:
     """Exit codes: 0 clean stop, 1 crashed, 2 missing configuration."""

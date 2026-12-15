@@ -568,6 +568,46 @@ def test_h2_delete_shared_run_keeps_other_scenario(app_client, database_url):
     eng.dispose()
 
 
+def test_results_sync_keeps_json_http_values_and_rejects_inprocess_unknown_objects(app_client, database_url):
+    """HTTP result sync remains JSON-compatible; direct non-JSON models become 422.
+
+    `actual`/`expected`/`diff` originate in an HTTP JSON body, so UUIDs are strings and
+    decimal/date objects cannot arrive from the browser. Test the direct model boundary too:
+    an unsupported object must be rejected during validation, not fail later as a 500 JSONB
+    persistence error.
+    """
+    from decimal import Decimal
+    from pydantic import ValidationError
+    from rtb_backend.scenarios.schemas import ResultsSyncRow
+
+    ids = _seed(database_url)
+    seeded = _seed_run_result(database_url, ids["s"])
+    _login(app_client, database_url, email="typed-sync@example.com")
+    response = app_client.post(
+        f"/api/v1/scenarios/{ids['s']}/results/sync",
+        json={
+            "run_id": seeded["run"],
+            "rows": [{
+                "id": seeded["result"],
+                "status": "pass",
+                "actual": {"decimal_as_json_number": 10.25, "nested": ["2026-12-14"]},
+                "expected": {"id_like_string": str(uuid4())},
+                "diff": {},
+            }],
+        },
+        headers=CSRF,
+    )
+    assert response.status_code == 200
+
+    # Direct/in-process callers can supply Decimal; it is accepted and serialized by the
+    # shared codec as fixed-point text rather than failing inside the service write.
+    row = ResultsSyncRow(status="pass", actual={"n": Decimal("10.250")})
+    assert row.actual == {"n": Decimal("10.250")}
+    with pytest.raises(ValidationError) as exc:
+        ResultsSyncRow(status="pass", actual={"unsupported": object()})
+    assert "invalid_input" in str(exc.value)
+
+
 def test_h3_sync_updates_runs_summary_parity(app_client, database_url):
     """H3: same txn updates runs.summary pass/fail/total (allowlisted) like resultSync.ts:63–65."""
     ids = _seed(database_url)

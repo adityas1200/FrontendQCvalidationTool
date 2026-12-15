@@ -17,6 +17,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from rtb_backend.errors import ApiError
+from rtb_backend.json_codec import json_dumps
 from rtb_backend.jobs.service import enqueue_job
 
 _log = logging.getLogger("rtb.jobs.orchestrate")
@@ -391,7 +392,7 @@ def enqueue_orchestrate(
             "st": st,
             "sid": sid,
             "trig": trig,
-            "sum": json.dumps(summary),
+            "sum": json_dumps(summary),
         },
     ).mappings().first()
     if not row:

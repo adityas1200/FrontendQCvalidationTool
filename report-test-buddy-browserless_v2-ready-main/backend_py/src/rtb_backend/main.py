@@ -16,11 +16,12 @@ from rtb_backend.auth.sessions import cleanup_expired_sessions
 from rtb_backend.config import get_settings
 from rtb_backend.db import init_engine, session_scope
 from rtb_backend.errors import ApiError, api_error_handler
+from rtb_backend.logging_config import configure_api_logging
 from rtb_backend.dashboard.routes import router as dashboard_router
 from rtb_backend.screens.routes import router as screens_router
 from rtb_backend.sql_templates.routes import router as sql_templates_router
 
-logging.basicConfig(level=logging.INFO)
+configure_api_logging()
 _log = logging.getLogger("rtb")
 
 

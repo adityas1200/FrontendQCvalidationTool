@@ -5,6 +5,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field, model_validator
 
+from rtb_backend.json_codec import json_dumps
 from rtb_backend.screens.schemas import Criticality, ScenarioType
 
 TITLE_MAX = 500
@@ -148,13 +149,15 @@ class ResultsSyncRow(BaseModel):
 
     @model_validator(mode="after")
     def json_sizes(self) -> ResultsSyncRow:
-        import json
-
         for field in ("actual", "expected", "diff"):
             val = getattr(self, field)
             if val is None:
                 continue
-            blob = json.dumps(val, separators=(",", ":"), default=str)
+            try:
+                blob = json_dumps(val, separators=(",", ":"))
+            except TypeError as e:
+                # API bodies are JSON-only. Fail at validation rather than later during JSONB write.
+                raise ValueError("invalid_input") from e
             if len(blob.encode("utf-8")) > RESULT_JSON_MAX:
                 raise ValueError("invalid_input")
         return self

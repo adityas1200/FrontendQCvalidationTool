@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 from rtb_backend.artifacts.store import artifact_key, get_artifact_store
 from rtb_backend.browserless.kpis import extract_kpis_from_run, flatten_stored_side
 from rtb_backend.jobs.combo_match import match_combination
+from rtb_backend.json_codec import json_dumps
 from rtb_backend.runs.sanitize import SUMMARY_ALLOWLIST
 
 _log = logging.getLogger("rtb.jobs.persist")
@@ -323,7 +324,7 @@ def persist_main_manual_run(
             "sid": scenario_id,
             "st": run_status,
             "started": started,
-            "sum": json.dumps(summary),
+            "sum": json_dumps(summary),
         },
     )
 
@@ -347,8 +348,8 @@ def persist_main_manual_run(
                 "rid": run_id,
                 "sid": row["scenario_id"],
                 "st": row["status"],
-                "exp": json.dumps(row["expected"]),
-                "act": json.dumps(row["actual"]),
+                "exp": json_dumps(row["expected"]),
+                "act": json_dumps(row["actual"]),
                 "shot": row.get("screenshot_url"),
                 "crit": row["criticality"],
                 "sev": row["severity"],
@@ -366,7 +367,7 @@ def persist_main_manual_run(
                 WHERE id = CAST(:id AS uuid)
                 """
             ),
-            {"id": run_id, "st": run_status, "sum": json.dumps(summary)},
+            {"id": run_id, "st": run_status, "sum": json_dumps(summary)},
         )
 
     _ = shot_rejected
@@ -466,7 +467,7 @@ def persist_reference_expected(
                 WHERE id = CAST(:id AS uuid)
                 """
             ),
-            {"id": str(row["id"]), "exp": json.dumps(expected), "st": status},
+            {"id": str(row["id"]), "exp": json_dumps(expected), "st": status},
         )
         updated += 1
 
@@ -509,6 +510,6 @@ def persist_reference_expected(
                 WHERE id = CAST(:id AS uuid)
                 """
             ),
-            {"id": target_run_id, "st": run_status, "sum": json.dumps(merged)},
+            {"id": target_run_id, "st": run_status, "sum": json_dumps(merged)},
         )
     return updated

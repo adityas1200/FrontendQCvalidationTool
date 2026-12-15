@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import uuid
+from datetime import date, datetime
+from decimal import Decimal
 
 from sqlalchemy import create_engine, text
 
@@ -233,6 +235,45 @@ def test_run_sql_sso_soft_fail(app_client, database_url):
     body = json.loads(st["result_ref"])
     assert body["ok"] is False
     assert body["error"] == "sso_not_supported_on_server"
+
+
+def test_real_snowflake_cursor_values_use_deno_like_rest_text(monkeypatch):
+    """Exercise the real connector cursor path with a fake snowflake.connector module.
+
+    Raw Snowflake values become REST-like strings before they enter rows/scalar; no
+    Snowflake connection is made.
+    """
+    import sys
+    import types
+    from rtb_backend.jobs.warehouse_sql import _real_snowflake_query
+
+    class Cursor:
+        description = [("INTEGER_SCALE",), ("FRACTION_SCALE",), ("NEGATIVE",), ("D",), ("TS",)]
+        def execute(self, _sql): pass
+        def fetchmany(self, _limit):
+            return [(Decimal("1.2E+5"), Decimal("10.250"), Decimal("-0.5"),
+                     date(2026, 12, 14), datetime(2026, 12, 14, 9, 8, 7))]
+        def close(self): pass
+
+    class Connection:
+        def cursor(self): return Cursor()
+        def close(self): pass
+
+    connector = types.SimpleNamespace(connect=lambda **_: Connection())
+    monkeypatch.setitem(sys.modules, "snowflake", types.SimpleNamespace(connector=connector))
+    monkeypatch.setitem(sys.modules, "snowflake.connector", connector)
+
+    out = _real_snowflake_query(params={}, sql="SELECT fake", limit=5)
+    assert out == {
+        "ok": True,
+        "columns": ["INTEGER_SCALE", "FRACTION_SCALE", "NEGATIVE", "D", "TS"],
+        "rows": [{
+            "INTEGER_SCALE": "120000", "FRACTION_SCALE": "10.250", "NEGATIVE": "-0.5",
+            "D": "2026-12-14", "TS": "2026-12-14T09:08:07",
+        }],
+        "row_count": 1,
+        "scalar": None,
+    }
 
 
 def test_run_warehouse_sql_helper_direct(database_url, monkeypatch):
