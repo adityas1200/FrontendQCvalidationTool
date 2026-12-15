@@ -77,6 +77,22 @@ export type RunResultsResponse = {
   truncated: boolean;
 };
 
+export type RunScopeScenario = {
+  id: string;
+  title: string | null;
+  type: string | null;
+  criticality: string | null;
+  report_id: string;
+  report: { id: string; name: string | null; workstream_id: string | null };
+  workstream: { id: string; name: string | null } | null;
+};
+
+export type RunScopeScenariosResponse = {
+  run_id: string;
+  scope_type: "scenario" | "report" | "workstream";
+  items: RunScopeScenario[];
+};
+
 export type RunProgress = {
   id: string;
   status: string | null;
@@ -124,6 +140,10 @@ export function fetchRuns(
 
 export function fetchRun(runId: string) {
   return apiFetch<RunRow>(`/api/v1/runs/${runId}`);
+}
+
+export function fetchRunScopeScenarios(runId: string) {
+  return apiFetch<RunScopeScenariosResponse>(`/api/v1/runs/${runId}/scope-scenarios`);
 }
 
 export function fetchRunProgress(runId: string) {

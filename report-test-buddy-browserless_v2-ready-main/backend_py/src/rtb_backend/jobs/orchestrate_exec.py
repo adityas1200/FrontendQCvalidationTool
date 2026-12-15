@@ -45,6 +45,7 @@ from rtb_backend.jobs.playwright_runtime import (
 )
 from rtb_backend.jobs import playwright_runtime as pw
 from rtb_backend.jobs.service import heartbeat_job, run_gate_for_job, update_job_progress
+from rtb_backend.script_gen.extraction_outcome import classify_runtime_payload
 from rtb_backend.jobs.warehouse_sql import run_warehouse_sql
 from rtb_backend.scenarios.filters_service import list_filter_matrix
 from rtb_backend.scenarios.script_service import REF_CODE_KEY, pick_canonical_script
@@ -53,6 +54,7 @@ from rtb_backend.orchestrate.warehouse_parity import (
     comparison_kpi_labels,
     kpi_aliases,
     map_sql_to_expected,
+    project_actual_for_comparison,
     report_kpi_labels,
 )
 
@@ -1071,7 +1073,9 @@ def _handle_orchestrate_scenario_inner(job: dict) -> tuple[str, str | None, str 
             _log.exception("orchestrate_browserless_failed")
             return "failed", None, "browserless_failed"
 
-        if looks_like_login_failure(main_payload):
+        main_class = classify_runtime_payload(main_payload, target="main")
+        if main_class["auth_failure"]:
+            # Only Deno-structured auth evidence may trip the shared profile breaker.
             db = session_scope()
             try:
                 mark_login_blocked(db, run_id, cred_id)
@@ -1082,6 +1086,7 @@ def _handle_orchestrate_scenario_inner(job: dict) -> tuple[str, str | None, str 
             main_payload = {
                 **main_payload,
                 "ok": False,
+                "error": main_class["error"] or main_payload.get("error"),
                 "__rtb_login_blocked": True,
             }
 
@@ -1164,9 +1169,16 @@ def _handle_orchestrate_scenario_inner(job: dict) -> tuple[str, str | None, str 
                 "login_blocked" if login_blocked_flag else "scrape_failed",
             )
 
-        # Build expected+status per combo (warehouse can fail per-combo — O7)
+        # Build expected+status per combo (warehouse can fail per-combo — O7).
+        # Deno persists a fresh actualMap projected onto configured comparison labels;
+        # never persist every incidental key from the raw browser scrape.
         def _one(c: dict[str, Any]) -> dict[str, Any]:
-            actual_vals = _pick_combo_kpis(main_payload, c)
+            raw_scraped = _pick_combo_kpis(main_payload, c)
+            actual_vals = project_actual_for_comparison(
+                comparison_labels=cmp_labels,
+                scraped=raw_scraped,
+                aliases=cmp_aliases,
+            )
             expected_vals, sql_meta, sql_row = _build_expected_for_combo(
                 scenario_id=scenario_id,
                 combo=c,

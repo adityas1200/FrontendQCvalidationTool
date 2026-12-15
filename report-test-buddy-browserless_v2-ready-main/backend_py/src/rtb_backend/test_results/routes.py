@@ -25,5 +25,5 @@ def get_test_result_screenshot(
     return Response(
         content=data,
         media_type=content_type,
-        headers={"Cache-Control": "private, max-age=300"},
+        headers={"Cache-Control": "private, no-store"},
     )

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { changePassword } from "@/api/auth";
 import { ApiError } from "@/api/client";
 import { isRtbAuth } from "@/lib/authMode";
@@ -22,6 +23,8 @@ function passwordPolicyError(pw: string): string | null {
 
 export default function Profile() {
   const rtb = isRtbAuth();
+  const [searchParams] = useSearchParams();
+  const redirectedForPasswordChange = searchParams.get("reason") === "password_change_required";
   const { user, roles, mustChangePassword, signOut, refreshRoles } = useAuth();
   const { theme, setTheme } = useTheme();
   const [currentPw, setCurrentPw] = useState("");
@@ -66,10 +69,10 @@ export default function Profile() {
           <p className="text-sm text-muted-foreground">Your account and password.</p>
         </div>
 
-        {rtb && mustChangePassword && (
+        {rtb && (mustChangePassword || redirectedForPasswordChange) && (
           <Alert variant="destructive">
             <AlertTitle>Password change required</AlertTitle>
-            <AlertDescription>You must change your password before continuing.</AlertDescription>
+            <AlertDescription>You must change your password in Profile → Change Password before accessing screens, runs, or dashboard data.</AlertDescription>
           </Alert>
         )}
 

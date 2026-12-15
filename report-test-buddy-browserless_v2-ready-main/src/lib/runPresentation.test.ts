@@ -42,4 +42,25 @@ describe("consistent run presentation", () => {
   it("counts combinations once and preserves failure precedence", () => {
     expect(countRunCases([{ scenario_id: scenarioId, derivedStatus: "pass" }, { scenario_id: scenarioId, derivedStatus: "fail" }])).toEqual({ pass: 0, fail: 1, pending: 0, total: 1 });
   });
+
+  it("counts the d143123b one-configured-KPI payload as a pass", () => {
+    const d143 = {
+      scenario_id: scenarioId,
+      status: "pass",
+      scenarios: { type: "warehouse_match" },
+      actual: { values: { "Total HCP Calls": 14453 }, filter: "Total | Total | Total | All" },
+      expected: {
+        values: { "Total HCP Calls": 14453 },
+        where_clause: '"WEEK" = \'Latest Week\'',
+        row: { TOTAL_HCP_CALLS: "14453", BLINK_TRX: "9" },
+      },
+      diff: {},
+    };
+    const configured = {
+      [scenarioId]: { kpi_tolerances: { "Total HCP Calls": { op: "eq", unit: "pct", value: 0 } } },
+    };
+    const counts = countRunCases(deriveRunResults([d143], configured));
+    expect(counts).toEqual({ pass: 1, fail: 0, pending: 0, total: 1 });
+    expect(presentedRunStatus({ status: "completed", summary: { pass: 1, fail: 0, total: 1 } }, counts)).toBe("completed");
+  });
 });

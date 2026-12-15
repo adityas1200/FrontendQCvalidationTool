@@ -331,6 +331,92 @@ def get_run_result(db: Session, run_id: UUID, result_id: UUID) -> dict[str, Any]
     }
 
 
+_SCOPE_SCENARIO_FORBIDDEN_KEYS = frozenset(
+    {
+        "password", "password_hash", "password_secret_ref", "api_key_secret_ref",
+        "token_secret_ref", "ws_endpoint_secret_ref", "secret_ref", "secret",
+    }
+)
+
+
+def _assert_scope_scenarios_safe(value: Any) -> None:
+    """Defense-in-depth: this read response must never grow secret-bearing fields."""
+    if isinstance(value, dict):
+        for key, nested in value.items():
+            low = str(key).lower()
+            if low in _SCOPE_SCENARIO_FORBIDDEN_KEYS or low.endswith("_secret_ref"):
+                raise ApiError(500, "secret_leak_prevented")
+            _assert_scope_scenarios_safe(nested)
+    elif isinstance(value, list):
+        for nested in value:
+            _assert_scope_scenarios_safe(nested)
+
+
+def list_run_scope_scenarios(db: Session, run_id: UUID) -> dict[str, Any]:
+    """Deno RunDetail pending-stub source for scenario/report/workstream runs.
+
+    This is read-only display metadata, not persisted pending ``test_results`` rows.
+    Deno orchestrator scope types are exactly scenario, report and workstream.
+    """
+    run = db.execute(
+        text("SELECT id, scope_type, scope_id FROM public.runs WHERE id = CAST(:id AS uuid)"),
+        {"id": str(run_id)},
+    ).mappings().first()
+    if not run:
+        raise ApiError(404, "not_found")
+    scope_type = str(run.get("scope_type") or "")
+    scope_id = str(run.get("scope_id") or "")
+    if scope_type not in ("scenario", "report", "workstream") or not scope_id:
+        raise ApiError(400, "unsupported_scope_type")
+
+    scope_where = {
+        "scenario": "s.id = CAST(:scope_id AS uuid)",
+        "report": "s.report_id = CAST(:scope_id AS uuid)",
+        "workstream": "r.workstream_id = CAST(:scope_id AS uuid)",
+    }[scope_type]
+    rows = [
+        dict(row)
+        for row in db.execute(
+            text(
+                f"""
+                SELECT s.id, s.title, s.type, s.criticality, s.report_id,
+                       r.id AS report_id_join, r.name AS report_name, r.workstream_id,
+                       w.id AS workstream_id_join, w.name AS workstream_name
+                FROM public.scenarios s
+                JOIN public.reports r ON r.id = s.report_id
+                LEFT JOIN public.workstreams w ON w.id = r.workstream_id
+                WHERE {scope_where} AND COALESCE(s.deferred, false) = false
+                ORDER BY COALESCE(w.name, ''), r.name, s.title, s.id
+                """
+            ),
+            {"scope_id": scope_id},
+        ).mappings().all()
+    ]
+    items = [
+        {
+            "id": str(row["id"]),
+            "title": row["title"],
+            "type": row["type"],
+            "criticality": row["criticality"],
+            "report_id": str(row["report_id"]),
+            "report": {
+                "id": str(row["report_id_join"]),
+                "name": row["report_name"],
+                "workstream_id": str(row["workstream_id"]) if row.get("workstream_id") else None,
+            },
+            "workstream": (
+                {"id": str(row["workstream_id_join"]), "name": row["workstream_name"]}
+                if row.get("workstream_id_join")
+                else None
+            ),
+        }
+        for row in rows
+    ]
+    out = {"run_id": str(run["id"]), "scope_type": scope_type, "items": items}
+    _assert_scope_scenarios_safe(out)
+    return out
+
+
 def execution_locks(db: Session) -> dict[str, Any]:
     """Running scopes for badges (replaces supabase useExecutionLocks in rtb)."""
     active = [

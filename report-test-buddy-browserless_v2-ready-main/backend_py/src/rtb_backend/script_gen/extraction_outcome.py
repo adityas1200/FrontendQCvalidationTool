@@ -88,12 +88,95 @@ def report_login_failure(payload: Any) -> str | None:
     return "stayed_on_login_page" if walk(payload) else None
 
 
+def _payload_url(payload: Any) -> str | None:
+    """Port extraction-outcome.ts extractPayloadUrl (only structured URL fields)."""
+    if not isinstance(payload, dict):
+        return None
+    extracted = payload.get("extracted")
+    extracted = extracted if isinstance(extracted, dict) else payload
+    result = extracted.get("result") if isinstance(extracted, dict) else None
+    result = result if isinstance(result, dict) else {}
+    raw = (
+        extracted.get("url")
+        or extracted.get("final_url")
+        or result.get("url")
+        or result.get("final_url")
+        or payload.get("url")
+        or ""
+    )
+    return str(raw).strip() or None
+
+
+def _payload_error(payload: Any) -> str | None:
+    """Port extraction-outcome.ts extractPayloadError; never inspect KPI values."""
+    if not isinstance(payload, dict):
+        return None
+    extracted = payload.get("extracted")
+    extracted = extracted if isinstance(extracted, dict) else None
+    result = extracted.get("result") if isinstance(extracted, dict) else None
+    result = result if isinstance(result, dict) else {}
+    raw = (
+        payload.get("error")
+        or (extracted or {}).get("error")
+        or result.get("error")
+        or (payload.get("message") if payload.get("ok") is False else None)
+        or ((extracted or {}).get("message") if extracted and extracted.get("ok") is False else None)
+    )
+    return str(raw).strip() if raw is not None and str(raw).strip() else None
+
+
+def classify_runtime_payload(payload: Any, *, target: str = "main") -> dict[str, Any]:
+    """Deno extraction-outcome.ts:166-223 structured runtime classification.
+
+    Timeout wins over authentication. Only recognized error/message fields and final
+    URL pathname can establish auth failure; KPI values, tables, rows and diagnostics
+    are excluded by ``report_login_failure``.
+    """
+    error = _payload_error(payload)
+    url = _payload_url(payload)
+    top_error = payload.get("error") if isinstance(payload, dict) else None
+    if is_browserless_timeout_error(error) or is_browserless_timeout_error(top_error):
+        return {
+            "category": "browserless_timeout",
+            "error": error or "BROWSERLESS_TIMEOUT",
+            "url": url,
+            "auth_failure": False,
+            "browserless_timeout": True,
+        }
+    login_url = looks_like_login_page_url(url)
+    nested_auth = report_login_failure(payload)
+    auth_error = is_auth_failure_error(error) or bool(nested_auth)
+    if login_url or auth_error:
+        # Batch 1 needs the boolean only; reason taxonomy stays Deno-compatible enough
+        # without serializing arbitrary payload text into a persisted result.
+        return {
+            "category": "auth_failure",
+            "error": nested_auth or ("stayed_on_login_page" if login_url else "auth_failure"),
+            "url": url,
+            "auth_failure": True,
+            "browserless_timeout": False,
+        }
+    if error:
+        return {
+            "category": "fail",
+            "error": error,
+            "url": url,
+            "auth_failure": False,
+            "browserless_timeout": False,
+        }
+    return {
+        "category": "pass",
+        "error": None,
+        "url": url,
+        "auth_failure": False,
+        "browserless_timeout": False,
+    }
+
+
 def report_execution_retry_stop(payload: Any) -> str | None:
-    login = report_login_failure(payload)
-    if login:
-        return login
-    if isinstance(payload, dict):
-        err = payload.get("error") or payload.get("message")
-        if is_browserless_timeout_error(err):
-            return "browserless_timeout"
+    classified = classify_runtime_payload(payload)
+    if classified["auth_failure"]:
+        return str(classified["error"] or "auth_failure")
+    if classified["browserless_timeout"]:
+        return "browserless_timeout"
     return None

@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
+import { useEffect } from "react";
+import { BrowserRouter, Navigate, Route, Routes, useNavigate } from "react-router-dom";
 import { Toaster as Sonner } from "@/components/ui/sonner";
 import { Toaster } from "@/components/ui/toaster";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -7,6 +8,7 @@ import { AuthProvider } from "@/contexts/AuthContext";
 import { ThemeProvider } from "@/contexts/ThemeContext";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { isRtbAuth } from "@/lib/authMode";
+import { RTB_AUTH_NAVIGATION_EVENT, type RtbAuthNavigationDetail } from "@/api/client";
 import Auth from "./pages/Auth";
 import Profile from "./pages/Profile";
 import AdminUsers from "./pages/AdminUsers";
@@ -34,6 +36,19 @@ const queryClient = new QueryClient({
     },
   },
 });
+
+function RtbAuthNavigationListener() {
+  const navigate = useNavigate();
+  useEffect(() => {
+    const onAuthNavigation = (event: Event) => {
+      const detail = (event as CustomEvent<RtbAuthNavigationDetail>).detail;
+      if (detail?.to) navigate(detail.to, { replace: true });
+    };
+    window.addEventListener(RTB_AUTH_NAVIGATION_EVENT, onAuthNavigation);
+    return () => window.removeEventListener(RTB_AUTH_NAVIGATION_EVENT, onAuthNavigation);
+  }, [navigate]);
+  return null;
+}
 
 /** Full chrome + routes; only migrated screens load real pages (no Supabase). */
 function RtbRoutes() {
@@ -95,7 +110,7 @@ const App = () => (
       <Sonner />
       <BrowserRouter>
         <AuthProvider>
-          {isRtbAuth() ? <RtbRoutes /> : <SupabaseRoutes />}
+          {isRtbAuth() ? <><RtbAuthNavigationListener /><RtbRoutes /></> : <SupabaseRoutes />}
         </AuthProvider>
       </BrowserRouter>
     </TooltipProvider>

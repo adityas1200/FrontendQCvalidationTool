@@ -42,7 +42,12 @@ def screenshot_bytes_for_result(db: Session, result_id: UUID | str) -> tuple[byt
     raw = str(key).strip()
     if is_supabase_or_signed_url(raw):
         raise ApiError(404, "screenshot_expired")
-    if not raw.startswith("runs/"):
+    # A result may stream only its own server-stored run/scenario key. The client never
+    # supplies an object key; this also rejects a tampered row pointing at another run.
+    run_id = str(meta.get("run_id") or "")
+    scenario_id = str(meta.get("scenario_id") or "")
+    expected_prefix = f"runs/{run_id}/scenarios/{scenario_id}/"
+    if not run_id or not scenario_id or not raw.startswith(expected_prefix):
         raise ApiError(404, "screenshot_expired")
     store = get_artifact_store()
     if not store.exists(raw):

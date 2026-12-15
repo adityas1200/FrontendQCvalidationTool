@@ -9,7 +9,6 @@ from __future__ import annotations
 import base64
 import json
 import logging
-import re
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
@@ -56,15 +55,10 @@ def top_level_error_message(payload: dict[str, Any] | None) -> str | None:
 
 
 def looks_like_login_failure(payload: dict[str, Any] | None) -> bool:
-    if not payload:
-        return False
-    blob = json.dumps(payload, default=str).lower()
-    return bool(
-        re.search(
-            r"login|sign[- ]?in|auth(entication)? failed|invalid credentials|mstr.*password",
-            blob,
-        )
-    )
+    """Deno structured auth classifier — never scan arbitrary KPI/row values for text."""
+    from rtb_backend.script_gen.extraction_outcome import classify_runtime_payload
+
+    return bool(classify_runtime_payload(payload).get("auth_failure"))
 
 
 def should_persist_results(payload: dict[str, Any] | None) -> bool:

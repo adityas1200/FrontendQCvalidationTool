@@ -1,4 +1,7 @@
+import { isRtbAuth } from "@/lib/authMode";
+
 type ScreenshotResult = {
+  id?: string | null;
   has_screenshot?: boolean;
   screenshot_available?: boolean;
   screenshot_url?: string | null;
@@ -30,9 +33,15 @@ export function ResultScreenshotLink({
       <span className="text-muted-foreground text-xs">Screenshot not available yet</span>
     );
   }
-  if (result.screenshot_available && url) {
+  // RTB returns flags only for a private S3 object; turn the result id (never the
+  // storage key) into the existing authenticated stream endpoint. Presentation remains
+  // the same Deno case-card link, with no eager image fetch.
+  const rtbStreamUrl = isRtbAuth() && result.screenshot_available && result.id
+    ? `/api/v1/test-results/${encodeURIComponent(result.id)}/screenshot`
+    : null;
+  if ((result.screenshot_available && url) || rtbStreamUrl) {
     return (
-      <a href={url} target="_blank" rel="noreferrer" className={className}>
+      <a href={rtbStreamUrl || url!} target="_blank" rel="noreferrer" className={className}>
         View screenshot →
       </a>
     );

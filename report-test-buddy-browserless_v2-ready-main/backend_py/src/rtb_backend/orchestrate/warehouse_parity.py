@@ -408,6 +408,39 @@ def kpi_aliases(assertion_spec: Any) -> dict[str, str]:
 # --- index.ts:2333-2374 SQL → expected per KPI label ---------------------------------
 
 
+def project_actual_for_comparison(
+    *,
+    comparison_labels: Sequence[str],
+    scraped: Mapping[str, Any],
+    aliases: Mapping[str, str] | None,
+) -> dict[str, Any]:
+    """Port Deno agent-orchestrate actualMap projection (index.ts:2377–2677).
+
+    ``pickComboKpis`` may retain incidental scraped values. Deno never persists those
+    directly for a configured case: it creates a fresh ``actualMap`` by iterating
+    ``comparisonKpiLabels``. When no labels are configured it falls back to the raw
+    scraped keys, so retain that exact fallback rather than adding Python-only filtering.
+    """
+    labels = list(comparison_labels) if comparison_labels else list(scraped.keys())
+    actual: dict[str, Any] = {}
+    for label in labels:
+        raw = lookup_configured_kpi_value(scraped, label, aliases)
+        if raw is MISSING:
+            # JS lookupConfiguredKpiValue -> undefined; Deno toNum(undefined) -> null.
+            actual[label] = None
+        elif is_structured_val(raw):
+            actual[label] = raw
+        elif is_identifier_kpi(label):
+            actual[label] = _js_string(raw).strip()
+        elif looks_like_date_value(raw):
+            actual[label] = _js_string(raw).strip()
+        elif isinstance(raw, str) and not is_numeric_scalar(raw):
+            actual[label] = raw.strip()
+        else:
+            actual[label] = to_num(raw)
+    return actual
+
+
 def map_sql_to_expected(
     *,
     comparison_labels: Sequence[str],

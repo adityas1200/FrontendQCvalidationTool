@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { isRtbAuth } from "@/lib/authMode";
-import { cancelRun, deleteRun, fetchRun, fetchRunDeletePreview, fetchRunResults } from "@/api/runs";
+import { cancelRun, deleteRun, fetchRun, fetchRunDeletePreview, fetchRunResults, fetchRunScopeScenarios } from "@/api/runs";
 import { ApiError } from "@/api/client";
 import { useParams, useNavigate, useSearchParams } from "react-router-dom";
 import { AppLayout } from "@/components/AppLayout";
@@ -19,6 +19,7 @@ import { toast } from "@/hooks/use-toast";
 import { fetchRunAssertionSpecs, fetchRunTestResults } from "@/lib/runTestResults";
 import { fetchCanonicalScriptApi } from "@/api/scenarios";
 import { effectiveRunBounds } from "@/lib/runTiming";
+import { runningScopePlaceholders } from "@/lib/runScopePlaceholders";
 
 function formatRunDuration(startedAt?: string | null, finishedAt?: string | null) {
   if (!startedAt) return "—";
@@ -109,11 +110,30 @@ export default function RunDetail() {
     refetchOnMount: "always",
   });
 
-  // While a run is in progress, surface scenarios that haven't produced a result yet as "pending".
-  const { data: scopeScenarios } = useQuery({
-    queryKey: ["run-scope-scenarios", id, (run as any)?.scope_type, (run as any)?.scope_id],
-    enabled: !rtb && !!(run as any)?.scope_id,
+  // Deno RunDetail showed client-only pending placeholders for every in-scope,
+  // non-deferred scenario while a suite was running. RTB asks the Python API for
+  // the same display-only metadata. A failed lookup deliberately falls back to
+  // stored results; it must never break Run Detail or manufacture DB rows.
+  const { data: scopeScenarios, isError: scopeScenariosFailed } = useQuery({
+    queryKey: ["run-scope-scenarios", id, rtb, (run as any)?.scope_type, (run as any)?.scope_id],
+    enabled: !!id && isRunning,
     queryFn: async () => {
+      if (rtb) {
+        const res = await fetchRunScopeScenarios(id!);
+        return res.items.map((s) => ({
+          id: s.id,
+          title: s.title,
+          type: s.type,
+          criticality: s.criticality,
+          report_id: s.report_id,
+          reports: {
+            id: s.report.id,
+            name: s.report.name,
+            workstream_id: s.report.workstream_id,
+            workstreams: s.workstream,
+          },
+        }));
+      }
       const r = run as any;
       if (r.scope_type === "report") {
         return (await supabase
@@ -142,29 +162,15 @@ export default function RunDetail() {
     refetchInterval: isRunning ? 3000 : false,
   });
 
-  const merged = useMemo(() => {
-    const have = new Set((results || []).map((r: any) => r.scenario_id));
-    const stubs = isRunning ? (scopeScenarios || [])
-      .filter((s: any) => !have.has(s.id))
-      .map((s: any) => ({
-        id: `pending-${s.id}`,
-        scenario_id: s.id,
-        run_id: id,
-        status: "pending",
-        criticality: s.criticality,
-        severity: null,
-        analysis: null,
-        expected: null,
-        actual: null,
-        diff: null,
-        healing_status: null,
-        healing_proposal: null,
-        screenshot_url: null,
-        created_at: (run as any)?.started_at || new Date().toISOString(),
-        scenarios: s,
-      })) : [];
-    return [...(results || []), ...stubs];
-  }, [results, scopeScenarios, id, run, isRunning]);
+  const merged = useMemo(() => [
+    ...(results || []),
+    ...runningScopePlaceholders(
+      run as any,
+      results || [],
+      scopeScenariosFailed ? undefined : scopeScenarios,
+      id,
+    ),
+  ], [results, scopeScenarios, scopeScenariosFailed, id, run]);
 
   const scenarioIds = useMemo(
     () => Array.from(new Set((merged || []).map((result: any) => result.scenario_id).filter(Boolean))),

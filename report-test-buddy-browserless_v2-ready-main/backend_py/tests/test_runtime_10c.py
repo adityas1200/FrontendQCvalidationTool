@@ -463,19 +463,46 @@ def test_k5_k6_screenshot_stream_and_idor(app_client, seeded, database_url, monk
     res = app_client.get(f"/api/v1/runs/{run_id}/results/{rid}")
     assert res.status_code == 200
     body = res.json()
+    assert body["has_screenshot"] is True
+    assert body["screenshot_available"] is True
     assert body["screenshot_status"] == "available"
-    assert body["screenshot_url"] is None
+    assert body["screenshot_url"] is None  # raw S3 key is never in API JSON
+    assert str(key) not in json.dumps(body)
 
     shot = app_client.get(f"/api/v1/test-results/{rid}/screenshot")
     assert shot.status_code == 200
     assert shot.headers.get("content-type", "").startswith("image/png")
-    assert "private" in shot.headers.get("cache-control", "")
+    cache = shot.headers.get("cache-control", "")
+    assert "private" in cache and "no-store" in cache
+    assert str(key) not in str(dict(shot.headers)).lower()
+    assert str(key).encode() not in shot.content
     assert shot.content[:8] == b"\x89PNG\r\n\x1a\n"
 
-    # IDOR: unknown id → 404
+    # IDOR: unknown id → 404; client never submits a storage key.
     bad = app_client.get(f"/api/v1/test-results/{uuid4()}/screenshot")
     assert bad.status_code == 404
     assert bad.json()["error"] in ("not_found", "screenshot_expired")
+
+    # A result record pointing at a different run/scenario key is rejected before S3 read.
+    other_run = str(uuid4())
+    other_result = str(uuid4())
+    eng = _sa(database_url)
+    with eng.begin() as conn:
+        conn.execute(
+            text("INSERT INTO public.runs (id, scope_type, scope_id, trigger_source, status) VALUES (CAST(:id AS uuid), 'scenario', CAST(:sid AS uuid), 'manual', 'completed')"),
+            {"id": other_run, "sid": seeded["sid"]},
+        )
+        conn.execute(
+            text("INSERT INTO public.test_results (id, run_id, scenario_id, status, screenshot_url) VALUES (CAST(:id AS uuid), CAST(:rid AS uuid), CAST(:sid AS uuid), 'pass', :key)"),
+            {"id": other_result, "rid": other_run, "sid": seeded["sid"], "key": key},
+        )
+    eng.dispose()
+    mismatch = app_client.get(f"/api/v1/test-results/{other_result}/screenshot")
+    assert mismatch.status_code == 404
+    assert mismatch.json()["error"] == "screenshot_expired"
+
+    app_client.cookies.clear()
+    assert app_client.get(f"/api/v1/test-results/{rid}/screenshot").status_code == 401
 
 
 def test_k6_expired_and_legacy_supabase(app_client, seeded, database_url):

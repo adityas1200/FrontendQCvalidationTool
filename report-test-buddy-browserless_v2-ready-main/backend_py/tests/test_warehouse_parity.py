@@ -6,6 +6,7 @@ Deno refs: agent-orchestrate/index.ts:952-973 (buildWhere), 2277-2321 (call),
 
 from __future__ import annotations
 
+import json
 from decimal import Decimal
 from uuid import uuid4
 
@@ -17,6 +18,7 @@ from rtb_backend.orchestrate.warehouse_parity import (
     build_where,
     comparison_kpi_labels,
     map_sql_to_expected,
+    project_actual_for_comparison,
     preserve_configured_scalar,
     to_num,
 )
@@ -115,6 +117,44 @@ def test_labels_fall_back_to_scraped_keys_and_tolerances_win():
     assert comparison_kpi_labels({}, ["R1", "R1"]) == ["R1"]
 
 
+def test_actual_projection_matches_deno_configured_and_empty_label_paths():
+    raw = {
+        "Total HCP Calls": "14,453",
+        "Blink TRx": "9",
+        "filter": "Total | Total | All",
+        "where_clause": "Actual value was not extracted",
+    }
+    # Configured path: Deno loops only comparisonKpiLabels into a fresh actualMap.
+    assert project_actual_for_comparison(
+        comparison_labels=["Total HCP Calls"], scraped=raw, aliases={}
+    ) == {"Total HCP Calls": 14453}
+    # Empty-label fallback intentionally retains Deno pickComboKpis' raw key set;
+    # no Python-only stripping of filter/where_clause is introduced.
+    assert project_actual_for_comparison(
+        comparison_labels=[], scraped=raw, aliases={}
+    ) == {
+        "Total HCP Calls": 14453,
+        "Blink TRx": 9,
+        "filter": "Total | Total | All",
+        "where_clause": "Actual value was not extracted",
+    }
+
+
+def test_expected_values_only_contains_configured_kpi_not_sql_metadata():
+    out = _map(
+        ["Total HCP Calls"],
+        ["TOTAL_HCP_CALLS", "BLINK_TRX", "where_clause", "filter"],
+        [{
+            "TOTAL_HCP_CALLS": "14453",
+            "BLINK_TRX": "9",
+            "where_clause": "Actual value was not extracted",
+            "filter": "Total | Total | All",
+        }],
+        scalar="14453",
+    )
+    assert out == {"Total HCP Calls": 14453}
+
+
 # --- orchestrator end-to-end (local rtb_test DB, fake runner + fake warehouse) -------
 
 
@@ -202,6 +242,62 @@ def test_orchestrator_sends_deno_where_and_keys_expected_by_label(
     assert res["expected"]["values"] == {"revenue": 42, "units": 42}  # scalar copied
     assert res["expected"]["where_clause"] == kw["where_clause"]
     assert res["status"] == "pass"
+
+
+def test_orchestrator_projects_d143123b_shape_to_one_configured_kpi(app_client, database_url, monkeypatch):
+    """Configured warehouse cases persist Deno's fresh one-KPI maps, not raw scrape noise."""
+    monkeypatch.setenv("BROWSERLESS_TOKEN", "tok")
+    cid = str(uuid4())
+    insert_user(database_url, email="configured-kpi@example.com", password="UserPassword!!!!!")
+    tree = _seed_report(
+        database_url,
+        scenarios=1,
+        with_script=True,
+        sql_template=True,
+        combos=[{"id": cid, "label": "Total | Total | Total | All | Latest Week | Total", "filters": {}}],
+    )
+    eng = _sa(database_url)
+    with eng.begin() as conn:
+        conn.execute(
+            text("UPDATE public.scripts SET assertion_spec = CAST(:spec AS jsonb) WHERE scenario_id = CAST(:sid AS uuid)"),
+            {
+                "sid": tree["sids"][0],
+                "spec": json.dumps({"kpi_tolerances": {"Total HCP Calls": {"value": 0, "unit": "pct", "op": "eq"}}}),
+            },
+        )
+    eng.dispose()
+    assert login(app_client, "configured-kpi@example.com", "UserPassword!!!!!").status_code == 200
+    set_playwright_runner_override(_MatrixRunner({cid: {
+        "Total HCP Calls": 14453,
+        "Blink TRx": 9,
+        "NRx Total": 8,
+        "filter": "Total | Total | Total | All | Latest Week | Total",
+        "where_clause": "Actual value was not extracted",
+    }}))
+    monkeypatch.setattr(
+        "rtb_backend.jobs.orchestrate_exec.run_warehouse_sql",
+        lambda _db, **_kw: {
+            "ok": True,
+            "columns": ["TOTAL_HCP_CALLS", "BLINK_TRX", "where_clause", "filter"],
+            "rows": [{
+                "TOTAL_HCP_CALLS": "14453", "BLINK_TRX": "9",
+                "where_clause": "Actual value was not extracted",
+                "filter": "Total | Total | Total | All | Latest Week | Total",
+            }],
+            "row_count": 1,
+            "scalar": "14453",
+            "connector": "fake",
+        },
+    )
+    run_id = _run(app_client, tree["sids"][0])
+    (res,) = _results(database_url, run_id)
+    assert res["status"] == "pass"
+    assert res["actual"]["values"] == {"Total HCP Calls": 14453}
+    assert res["expected"]["values"] == {"Total HCP Calls": 14453}
+    assert res["expected"]["where_clause"] is None
+    assert res["expected"]["row"]["where_clause"] == "Actual value was not extracted"
+    assert "filter" not in res["expected"]["values"]
+    assert "where_clause" not in res["actual"]["values"]
 
 
 def test_orchestrator_missing_mapping_fails_without_sql(app_client, database_url, monkeypatch):

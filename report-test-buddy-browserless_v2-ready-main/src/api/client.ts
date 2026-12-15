@@ -1,3 +1,20 @@
+import { isRtbAuth } from "@/lib/authMode";
+
+export const RTB_AUTH_NAVIGATION_EVENT = "rtb-api-auth-navigation";
+
+export type RtbAuthNavigationDetail = { to: "/auth" | "/profile?reason=password_change_required" };
+
+function notifyRtbAuthNavigation(status: number, code: string) {
+  if (!isRtbAuth() || typeof window === "undefined") return;
+  const to: RtbAuthNavigationDetail["to"] | null = status === 401
+    ? "/auth"
+    : code === "password_change_required"
+    ? "/profile?reason=password_change_required"
+    : null;
+  if (!to || window.location.pathname + window.location.search === to) return;
+  window.dispatchEvent(new CustomEvent<RtbAuthNavigationDetail>(RTB_AUTH_NAVIGATION_EVENT, { detail: { to } }));
+}
+
 export class ApiError extends Error {
   status: number;
   code: string;
@@ -50,6 +67,7 @@ export async function apiFetch<T = unknown>(path: string, options: ApiOptions = 
       body && typeof body === "object" ? (body as Record<string, unknown>) : null;
     const code =
       obj && "error" in obj ? String(obj.error) : `http_${res.status}`;
+    notifyRtbAuthNavigation(res.status, code);
     throw new ApiError(res.status, code, obj);
   }
 

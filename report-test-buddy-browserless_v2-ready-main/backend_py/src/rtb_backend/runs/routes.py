@@ -51,6 +51,16 @@ def run_detail(
     return service.get_run(db, run_id)
 
 
+@router.get("/api/v1/runs/{run_id}/scope-scenarios")
+def run_scope_scenarios(
+    run_id: UUID,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[dict[str, Any], Depends(require_user)],
+) -> dict[str, Any]:
+    """Read-only source for Deno-equivalent pending UI placeholders."""
+    return service.list_run_scope_scenarios(db, run_id)
+
+
 @router.get("/api/v1/runs/{run_id}/progress")
 def run_progress(
     run_id: UUID,

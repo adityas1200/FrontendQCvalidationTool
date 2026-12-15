@@ -79,6 +79,13 @@ Python's Snowflake connector yields native `date` / `datetime`; RTB converts tho
 until a recorded Deno/Snowflake payload establishes the exact format. This affects raw
 `expected.row` / SQL job result display values; configured date comparison still receives text.
 
+### Cold-login serialization is deferred to storage-state reuse
+
+Python has a cross-task `credential_login_locks` lease, but it is intentionally not wired
+without session reuse: locking every Browserless call would serialize whole same-profile suites.
+When encrypted storage-state reuse lands, Python will serialize only the first cold/fresh login
+per credential profile, matching Deno's `withColdLoginGuard` intent.
+
 ### Result timing persistence is absent in Python
 
 Deno stores `actual.timing = scenarioTiming.snapshot(...)` on normal and failure result rows
@@ -91,6 +98,8 @@ Deno derives totals from persisted payload execution outcomes and leaves a run `
 there are pending rows (`agent-orchestrate/index.ts:2941–2962`). Python recounts raw
 `test_results.status` values and turns pending rows with no active jobs into `failed`
 (`jobs/finalize.py:45–88,335–340`). This is not changed in this round.
+
+- all authenticated users can edit workstreams/screens/scenarios/runs (Deno parity); consider admin-only writes
 
 ## External triggers — deferred
 

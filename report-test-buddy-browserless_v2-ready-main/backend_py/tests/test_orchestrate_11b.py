@@ -738,6 +738,38 @@ def test_warehouse_error_one_combo_continues(app_client, database_url, monkeypat
     assert "resolved_sql" not in json.dumps(bad_exp)
 
 
+def test_login_words_inside_successful_values_do_not_block_same_profile_sibling(app_client, database_url, monkeypatch):
+    """Deno classifier ignores KPI/table values and non-login URL paths when deciding auth."""
+    monkeypatch.setenv("BROWSERLESS_TOKEN", "tok")
+    insert_user(database_url, email="login-kpi@example.com", password="UserPassword!!!!!")
+    tree = _seed_report(database_url, scenarios=2, with_script=True)
+    assert login(app_client, "login-kpi@example.com", "UserPassword!!!!!").status_code == 200
+    runner = _CountingRunner({
+        "data": {
+            "ok": True,
+            "result": {"kpis": {"Login Conversion": 12}, "url": "https://report.example/dossier/login-performance"},
+            "values": {"Login diagnostic": "sign-in complete"},
+        }
+    })
+    set_playwright_runner_override(runner)
+    run = app_client.post(
+        "/api/v1/orchestrate", headers=CSRF,
+        json={"scope_type": "report", "scope_id": tree["rid"], "concurrency": 1},
+    )
+    assert run.status_code == 200
+    run_id = run.json()["run_id"]
+    assert run_worker_once(worker_id="w-login-word-1", run_housekeeping=False)
+    assert run_worker_once(worker_id="w-login-word-2", run_housekeeping=False)
+    assert runner.calls == 2
+    eng = _sa(database_url)
+    with eng.connect() as conn:
+        summary = _j(conn.execute(text("SELECT summary FROM public.runs WHERE id = CAST(:r AS uuid)"), {"r": run_id}).scalar())
+        jobs = conn.execute(text("SELECT status, error_code FROM public.worker_jobs WHERE run_id = CAST(:r AS uuid)"), {"r": run_id}).mappings().all()
+    eng.dispose()
+    assert summary.get("login_blocked_profiles") == []
+    assert all(job["status"] == "succeeded" and job["error_code"] is None for job in jobs)
+
+
 def test_login_breaker_across_workers(app_client, database_url, monkeypatch):
     monkeypatch.setenv("BROWSERLESS_TOKEN", "tok")
     insert_user(database_url, email="brk@example.com", password="UserPassword!!!!!")
@@ -807,6 +839,38 @@ def test_login_breaker_across_workers(app_client, database_url, monkeypatch):
         assert SECRET_PW.lower() not in blob
         assert "screenshot_b64" not in blob
         assert "playwright_code" not in blob
+
+
+def test_warehouse_failure_does_not_stop_distinct_sibling_scenario(app_client, database_url, monkeypatch):
+    """One scenario's warehouse failure remains local; its sibling still runs and passes."""
+    monkeypatch.setenv("BROWSERLESS_TOKEN", "tok")
+    insert_user(database_url, email="isolation@example.com", password="UserPassword!!!!!")
+    tree = _seed_report(database_url, scenarios=2, with_script=True, sql_template=True)
+    assert login(app_client, "isolation@example.com", "UserPassword!!!!!").status_code == 200
+    set_playwright_runner_override(_CountingRunner({"data": {"ok": True, "result": {"kpis": {"revenue": 100}}}}))
+    first, second = tree["sids"]
+
+    def _fake_wh(_db, *, scenario_id, **_kwargs):
+        if str(scenario_id) == first:
+            return {"ok": False, "error": "network_failed", "connector": "fake"}
+        return {"ok": True, "columns": ["revenue"], "rows": [{"revenue": 100}], "row_count": 1, "scalar": 100, "connector": "fake"}
+
+    monkeypatch.setattr("rtb_backend.jobs.orchestrate_exec.run_warehouse_sql", _fake_wh)
+    run = app_client.post("/api/v1/orchestrate", headers=CSRF, json={"scope_type": "report", "scope_id": tree["rid"], "concurrency": 1})
+    assert run.status_code == 200
+    run_id = run.json()["run_id"]
+    assert run_worker_once(worker_id="w-isolate-1", run_housekeeping=False)
+    assert run_worker_once(worker_id="w-isolate-2", run_housekeeping=False)
+
+    eng = _sa(database_url)
+    with eng.connect() as conn:
+        rows = conn.execute(text("SELECT scenario_id::text, status FROM public.test_results WHERE run_id = CAST(:r AS uuid)"), {"r": run_id}).mappings().all()
+        jobs = conn.execute(text("SELECT payload, status, error_code FROM public.worker_jobs WHERE run_id = CAST(:r AS uuid) ORDER BY created_at"), {"r": run_id}).mappings().all()
+    eng.dispose()
+    by_scenario = {row["scenario_id"]: row["status"] for row in rows}
+    assert by_scenario[first] == "fail"
+    assert by_scenario[second] == "pass"
+    assert all(job["status"] == "succeeded" and job["error_code"] is None for job in jobs)
 
 
 def test_suite_main_ref_parallel_slots(monkeypatch):

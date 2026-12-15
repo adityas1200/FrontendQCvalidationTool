@@ -1,6 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ResultScreenshotLink } from "./resultScreenshot";
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 describe("ResultScreenshotLink", () => {
   it("shows unavailable copy when API flags has_screenshot without a safe URL (Supabase-mode)", () => {
@@ -59,5 +63,25 @@ describe("ResultScreenshotLink", () => {
     );
     expect(html).toContain('href="/screenshot/local-demo.png"');
     expect(html).toContain("View screenshot");
+  });
+
+  it("uses the authenticated RTB screenshot stream when the API intentionally withholds the S3 key", () => {
+    vi.stubEnv("VITE_AUTH_MODE", "rtb");
+    const resultId = "11111111-2222-3333-4444-555555555555";
+    const html = renderToStaticMarkup(
+      ResultScreenshotLink({
+        result: {
+          id: resultId,
+          has_screenshot: true,
+          screenshot_available: true,
+          screenshot_url: null,
+          screenshot_status: "available",
+        },
+      }),
+    );
+    expect(html).toContain(`href="/api/v1/test-results/${resultId}/screenshot"`);
+    expect(html).toContain("View screenshot");
+    expect(html).not.toContain("runs/");
+    expect(html).not.toContain("x-amz-");
   });
 });

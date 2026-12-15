@@ -259,6 +259,50 @@ def test_auth_matrix_runs_and_status(app_client, database_url):
     assert app_client.get("/api/v1/execution-locks").status_code == 200
 
 
+def test_run_scope_scenarios_are_read_only_deno_pending_stub_source(app_client, database_url):
+    ids = _seed(database_url)
+    _login(app_client, database_url, email="scope-view@example.com")
+
+    report = app_client.get(f"/api/v1/runs/{ids['run_done']}/scope-scenarios")
+    assert report.status_code == 200
+    body = report.json()
+    assert body["scope_type"] == "report"
+    assert {s["id"] for s in body["items"]} == {ids["s_pass"], ids["s_fail"], ids["s_pend"]}
+    _assert_no_secrets(body)
+
+    scenario = app_client.get(f"/api/v1/runs/{ids['run_running']}/scope-scenarios")
+    assert scenario.status_code == 200
+    assert [s["id"] for s in scenario.json()["items"]] == [ids["s_pass"]]
+
+    # Endpoint never writes pending test_results: it is only the RunDetail UI source.
+    eng = _sa(database_url)
+    with eng.connect() as conn:
+        before = conn.execute(text("SELECT count(*) FROM public.test_results WHERE run_id = CAST(:r AS uuid)"), {"r": ids["run_running"]}).scalar_one()
+    eng.dispose()
+    assert before == 0
+
+
+def test_run_scope_scenarios_workstream_and_deferred_exclusion(app_client, database_url):
+    ids = _seed(database_url)
+    _login(app_client, database_url, email="scope-workstream@example.com")
+    eng = _sa(database_url)
+    with eng.begin() as conn:
+        run = conn.execute(
+            text("""
+                INSERT INTO public.runs (id, scope_type, scope_id, status, trigger_source, started_at)
+                VALUES (gen_random_uuid(), 'workstream', CAST(:ws AS uuid), 'running', 'manual', now())
+                RETURNING id
+            """),
+            {"ws": ids["ws"]},
+        ).scalar_one()
+        conn.execute(text("UPDATE public.scenarios SET deferred = true WHERE id = CAST(:id AS uuid)"), {"id": ids["s_pend"]})
+    eng.dispose()
+    got = app_client.get(f"/api/v1/runs/{run}/scope-scenarios")
+    assert got.status_code == 200
+    assert {s["id"] for s in got.json()["items"]} == {ids["s_pass"], ids["s_fail"], ids["s_other"]}
+    _assert_no_secrets(got.json())
+
+
 def test_runs_scope_rules_and_counts(app_client, database_url):
     ids = _seed(database_url)
     _login(app_client, database_url)
