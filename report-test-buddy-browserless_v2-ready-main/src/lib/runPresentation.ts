@@ -1,19 +1,41 @@
 import { deriveStoredResultStatus, type StoredResultStatus } from "./kpi-values";
 import { deriveExecutionOutcome } from "../../supabase/functions/_shared/execution-status";
 
+function storedStatusOnly(status: string | null | undefined): StoredResultStatus {
+  return status === "pass" || status === "fail" || status === "pending" ? status : "pending";
+}
+
 export function deriveRunResults<T extends {
   actual?: any; expected?: any; diff?: any; status?: string | null;
   scenario_id?: string | null; scenarios?: { type?: string | null } | null;
 }>(results: T[], specs: Record<string, any> = {}) {
-  return results.map((row) => ({
-    ...row,
-    executionOutcome: deriveExecutionOutcome(row, deriveStoredResultStatus({ actual: row.actual, expected: row.expected, diff: row.diff, spec: specs[row.scenario_id || ""], scenarioType: row.scenarios?.type || undefined, fallbackStatus: row.status })),
-    derivedStatus: deriveStoredResultStatus({
-      actual: row.actual, expected: row.expected, diff: row.diff,
-      spec: specs[row.scenario_id || ""], scenarioType: row.scenarios?.type || undefined,
+  return results.map((row) => {
+    const sid = String(row.scenario_id || "");
+    // Missing map entry ≠ empty spec. Empty `{}` means "no configured KPIs"
+    // (compare extracted keys). Absent key means specs are still loading or
+    // this scenario was not in the batch — do not all-key false-fail.
+    if (!sid || !Object.prototype.hasOwnProperty.call(specs, sid)) {
+      const stored = storedStatusOnly(row.status);
+      return {
+        ...row,
+        executionOutcome: deriveExecutionOutcome(row, stored),
+        derivedStatus: stored,
+      };
+    }
+    const derived = deriveStoredResultStatus({
+      actual: row.actual,
+      expected: row.expected,
+      diff: row.diff,
+      spec: specs[sid],
+      scenarioType: row.scenarios?.type || undefined,
       fallbackStatus: row.status,
-    }),
-  }));
+    });
+    return {
+      ...row,
+      executionOutcome: deriveExecutionOutcome(row, derived),
+      derivedStatus: derived,
+    };
+  });
 }
 
 export function countRunCases(results: Array<{ scenario_id?: string | null; derivedStatus: StoredResultStatus }>) {

@@ -13,6 +13,7 @@ from rtb_backend.auth.audit import write_admin_audit
 from rtb_backend.errors import ApiError
 from rtb_backend.json_codec import json_dumps
 from rtb_backend.runs.sanitize import allowlist_summary
+from rtb_backend.runs.service import _result_counts_sql
 
 # Live demo/seed statuses: pending, running, completed, failed, cancelled.
 # 'queued' is not written anywhere today — do not treat as cancellable.
@@ -48,22 +49,10 @@ def delete_preview(db: Session, run_id: UUID) -> dict[str, Any]:
     ).mappings().first()
     if not row:
         raise ApiError(404, "not_found")
-    counts = db.execute(
-        text(
-            """
-            SELECT
-              count(*)::int AS total,
-              count(*) FILTER (WHERE lower(coalesce(status,'')) IN ('pass','passed'))::int AS pass,
-              count(*) FILTER (WHERE lower(coalesce(status,'')) IN ('fail','failed'))::int AS fail,
-              count(*) FILTER (
-                WHERE lower(coalesce(status,'')) NOT IN ('pass','passed','fail','failed')
-              )::int AS pending
-            FROM public.test_results
-            WHERE run_id = CAST(:id AS uuid)
-            """
-        ),
-        {"id": str(run_id)},
-    ).mappings().one()
+    counts = _result_counts_sql(db, [str(run_id)]).get(
+        str(run_id),
+        {"pass": 0, "fail": 0, "pending": 0, "total": 0},
+    )
     status = str(row["status"] or "")
     active = status in CANCELABLE_STATUSES
     return {
@@ -71,12 +60,7 @@ def delete_preview(db: Session, run_id: UUID) -> dict[str, Any]:
         "status": status,
         "can_delete": not active,
         "blocking_reason": "run_active" if active else None,
-        "result_counts": {
-            "pass": int(counts["pass"]),
-            "fail": int(counts["fail"]),
-            "pending": int(counts["pending"]),
-            "total": int(counts["total"]),
-        },
+        "result_counts": counts,
     }
 
 

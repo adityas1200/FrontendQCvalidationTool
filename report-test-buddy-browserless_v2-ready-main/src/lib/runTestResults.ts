@@ -1,4 +1,8 @@
 import { supabase } from "@/integrations/supabase/client";
+import { ApiError } from "@/api/client";
+import { fetchRunAssertionSpecsByRun } from "@/api/runs";
+import { fetchCanonicalScriptApi } from "@/api/scenarios";
+import { isRtbAuth } from "@/lib/authMode";
 import { pickCanonicalScript } from "./canonicalScript";
 
 export const runResultColumns = "id, run_id, scenario_id, status, actual, expected, diff, criticality, severity, analysis, healing_status, healing_proposal, screenshot_url, created_at, scenarios(id, title, type, criticality, report_id, reports(id, name, workstream_id, workstreams(id, name)))";
@@ -29,8 +33,40 @@ export async function fetchRunTestResults(runIds: string[]) {
   return rows;
 }
 
+/** RTB fallback: per-scenario canonical script (N requests). Prefer fetchRunAssertionSpecsForRun. */
+async function fetchRtbRunAssertionSpecs(scenarioIds: string[]) {
+  const specs: Record<string, any> = {};
+  const ids = [...new Set(scenarioIds.filter(Boolean))];
+  await Promise.all(
+    ids.map(async (id) => {
+      try {
+        const res = await fetchCanonicalScriptApi(id);
+        specs[id] = (res.script as any)?.assertion_spec || {};
+      } catch {
+        specs[id] = {};
+      }
+    }),
+  );
+  return specs;
+}
+
+/** RTB: one GET /runs/{id}/assertion-specs; falls back to per-scenario if API is older. */
+export async function fetchRunAssertionSpecsForRun(runId: string, scenarioIds: string[] = []) {
+  if (!isRtbAuth()) return fetchRunAssertionSpecs(scenarioIds);
+  try {
+    const res = await fetchRunAssertionSpecsByRun(runId);
+    return res.specs || {};
+  } catch (e) {
+    if (e instanceof ApiError && (e.status === 404 || e.status === 405)) {
+      return fetchRtbRunAssertionSpecs(scenarioIds);
+    }
+    throw e;
+  }
+}
+
 /** Resolve the same canonical configuration for both run views without a single-request row cap. */
 export async function fetchRunAssertionSpecs(scenarioIds: string[]) {
+  if (isRtbAuth()) return fetchRtbRunAssertionSpecs(scenarioIds);
   const specs: Record<string, any> = {};
   const ids = [...new Set(scenarioIds.filter(Boolean))];
   if (ids.length > 10) {

@@ -19,7 +19,12 @@ from uuid import UUID, uuid4
 from sqlalchemy import text
 
 from rtb_backend.artifacts.store import artifact_key, get_artifact_store
-from rtb_backend.browserless.kpis import extract_kpis_from_run, status_from_kpi_maps
+from rtb_backend.browserless.kpis import (
+    extract_kpis_from_run,
+    is_kpi_noise_key,
+    looks_like_combo_label,
+    status_from_kpi_maps,
+)
 from rtb_backend.browserless.runner import FunctionRunner, ScriptRunner
 from rtb_backend.browserless.timeouts import playwright_job_hard_cap_s
 from rtb_backend.browserless.wrap import prepare_wrapped_script
@@ -305,11 +310,37 @@ def _insert_test_result(
 def _strip_noise(vals: dict[str, Any] | None) -> dict[str, Any]:
     if not vals:
         return {}
+    from rtb_backend.browserless.kpis import TREND_KEEP_KEYS
+
+    keep_trend = frozenset(TREND_KEEP_KEYS)
     return {
         k: v
         for k, v in vals.items()
-        if not str(k).startswith("__") and k not in ("results_by_id", "error", "ok")
+        if not str(k).startswith("__")
+        and k not in ("results_by_id", "error", "ok")
+        and (
+            k in keep_trend
+            or str(k).startswith("Trend check")
+            or (
+                not is_kpi_noise_key(str(k))
+                and not looks_like_combo_label(str(k))
+            )
+        )
     }
+
+
+def _merge_trend_siblings(vals: dict[str, Any], block: dict[str, Any]) -> dict[str, Any]:
+    """Trend scripts put grains/periods on the combo row, not always under values."""
+    from rtb_backend.browserless.kpis import TREND_KEEP_KEYS
+
+    out = dict(vals)
+    for key in TREND_KEEP_KEYS:
+        if out.get(key) is None and block.get(key) is not None:
+            out[key] = block[key]
+    for key, val in block.items():
+        if str(key).startswith("Trend check") and out.get(key) is None and val is not None:
+            out[key] = val
+    return out
 
 
 def _pick_combo_kpis(payload: dict[str, Any] | None, combo: dict[str, Any]) -> dict[str, Any]:
@@ -335,7 +366,13 @@ def _pick_combo_kpis(payload: dict[str, Any] | None, combo: dict[str, Any]) -> d
                     inner = block["result"]
                     vals = inner.get("kpis") if isinstance(inner.get("kpis"), dict) else inner
                 if isinstance(vals, dict):
-                    return _strip_noise(vals)
+                    return _strip_noise(_merge_trend_siblings(vals, block))
+                # Combo row itself is the KPI/trend map (no nested values).
+                if any(
+                    k in block
+                    for k in ("grains", "periods", "consecutive", "Weekly", "Monthly", "Quarterly")
+                ) or any(str(k).startswith("Trend check") for k in block):
+                    return _strip_noise(block)
     flat = extract_kpis_from_run(payload) or {}
     return _strip_noise(flat)
 
@@ -368,7 +405,11 @@ def _compare_with_op(
         diff: dict[str, Any] = {}
         if status == "fail":
             for k in set(actual) | set(expected):
-                if str(k).startswith("__"):
+                if (
+                    str(k).startswith("__")
+                    or is_kpi_noise_key(str(k))
+                    or looks_like_combo_label(str(k))
+                ):
                     continue
                 a, e = actual.get(k), expected.get(k)
                 if e is None:
@@ -385,7 +426,7 @@ def _compare_with_op(
     diff = {}
     ok = True
     for k in set(actual) | set(expected):
-        if str(k).startswith("__"):
+        if str(k).startswith("__") or is_kpi_noise_key(str(k)) or looks_like_combo_label(str(k)):
             continue
         a, e = actual.get(k), expected.get(k)
         if e is None:
@@ -453,6 +494,39 @@ def _run_browserless(
     return fe
 
 
+def _account_failed_workstream_child(
+    db,
+    *,
+    parent_run_id: str,
+    report_id: str,
+    error: str,
+) -> None:
+    """Roll up a report child that never produced a run (conflict / expand failure)."""
+    from rtb_backend.jobs.finalize import _bump_workstream_parent
+
+    try:
+        _bump_workstream_parent(
+            db,
+            parent_run_id=str(parent_run_id),
+            report_id=str(report_id),
+            child_status="failed",
+            counts={"pass": 0, "fail": 1, "cancelled": 0, "pending": 0, "total": 0},
+            account_error=str(error or "child_failed"),
+        )
+        _log.info(
+            "workstream_child_accounted parent=%s report=%s error=%s",
+            str(parent_run_id)[:8],
+            str(report_id)[:8],
+            error,
+        )
+    except Exception:
+        _log.exception(
+            "workstream_child_account_failed parent=%s report=%s",
+            str(parent_run_id)[:8],
+            str(report_id)[:8],
+        )
+
+
 def handle_orchestrate_report_exec(job: dict) -> tuple[str, str | None, str | None]:
     """Create child report run (parent exempt from 409) + enqueue scenarios concurrency 1."""
     payload = job.get("payload") or {}
@@ -470,6 +544,7 @@ def handle_orchestrate_report_exec(job: dict) -> tuple[str, str | None, str | No
     try:
         gate = run_gate_for_job(db, parent_run_id)
         if gate:
+            # Parent cancelled/missing — do not bump; parent is already terminal or gone.
             return "cancelled", None, gate
 
         if job_id:
@@ -484,9 +559,27 @@ def handle_orchestrate_report_exec(job: dict) -> tuple[str, str | None, str | No
             exclude_run_id=str(parent_run_id),
         )
         if conflict:
+            _account_failed_workstream_child(
+                db,
+                parent_run_id=str(parent_run_id),
+                report_id=str(report_id),
+                error="RUN_ALREADY_ACTIVE",
+            )
+            db.commit()
             return "failed", None, "RUN_ALREADY_ACTIVE"
 
-        slots = int(payload.get("browserless_slots") or browserless_slots_for_suite_child())
+        # Scenario / playwright jobs need real Browserless slots; this expand job may
+        # have been enqueued with browserless_slots=0 (workstream fan-out).
+        raw_slots = payload.get("browserless_slots")
+        try:
+            expand_slots = int(raw_slots) if raw_slots is not None else None
+        except (TypeError, ValueError):
+            expand_slots = None
+        slots = (
+            expand_slots
+            if expand_slots and expand_slots > 0
+            else browserless_slots_for_suite_child()
+        )
         trig = payload.get("trigger_source") or "manual"
         summary: dict[str, Any] = {
             "concurrency": 1,
@@ -517,11 +610,15 @@ def handle_orchestrate_report_exec(job: dict) -> tuple[str, str | None, str | No
         child_run_id = child["id"]
 
         scenario_ids = _list_scenario_ids_for_report(db, str(report_id))
+        # Schedule ticks have created_by=NULL (no owner). Do NOT fabricate a
+        # random uuid — worker_jobs.created_by REFERENCES users(id), so a
+        # synthetic id IntegrityError-rolls back the child run and the brand
+        # suite shows 10× child_failed with Total cases: 0 (run f1d8b0ef).
         _enqueue_scenario_children(
             db,
             run_id=child_run_id,
             scenario_ids=scenario_ids,
-            created_by=created_by or uuid4(),
+            created_by=created_by,
             concurrency=1,
             single_combo_id=None,
             browserless_slots=slots,
@@ -535,10 +632,30 @@ def handle_orchestrate_report_exec(job: dict) -> tuple[str, str | None, str | No
         return "succeeded", f"orch_report:{report_id}:{child_run_id}", None
     except ApiError as e:
         db.rollback()
+        try:
+            _account_failed_workstream_child(
+                db,
+                parent_run_id=str(parent_run_id),
+                report_id=str(report_id),
+                error=str(e.error or "orchestrate_report_failed"),
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
         return "failed", None, e.error
     except Exception:
         _log.exception("orchestrate_report_failed")
         db.rollback()
+        try:
+            _account_failed_workstream_child(
+                db,
+                parent_run_id=str(parent_run_id),
+                report_id=str(report_id),
+                error="orchestrate_report_failed",
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
         return "failed", None, "orchestrate_report_failed"
     finally:
         db.close()

@@ -19,7 +19,6 @@ import { ChevronDown, ChevronRight, Wrench, Pencil, Clock, Save, History } from 
 import { toast } from "sonner";
 import { StoredResultTable } from "@/components/StoredResultTable";
 import { fetchCanonicalScript } from "@/lib/canonicalScript";
-import { fetchCanonicalScriptApi } from "@/api/scenarios";
 import { configuredKpiNames, deriveStoredResultStatus } from "@/lib/kpi-values";
 import {
   aggregateComboExecutionAudits,
@@ -51,6 +50,9 @@ type Props = {
   scenarioTitle: string;
   scenarioType: string; // warehouse_match | reference_match | trend | range_check | functional
   scenarioMeta?: string;
+  /** From RunDetail's shared script query — avoids a second GET /scenarios/:id/script.
+   * `undefined` = still loading; `null` = loaded with no script/spec for this scenario. */
+  assertionSpec?: any | null;
   results: TR[]; // one per combo, may be length 1
   defaultOpen?: boolean;
   onChanged?: () => void;
@@ -82,6 +84,7 @@ export function RunScenarioCard({
   scenarioTitle,
   scenarioType,
   scenarioMeta,
+  assertionSpec,
   results,
   defaultOpen,
   onChanged,
@@ -89,26 +92,26 @@ export function RunScenarioCard({
   const rtb = isRtbAuth();
   const [open, setOpen] = useState(!!defaultOpen);
   const latest = results[0];
-  const { data: script } = useQuery({
-    queryKey: ["scenario-tolerances", scenarioId, rtb],
-    enabled: !!scenarioId,
-    queryFn: async () => {
-      if (rtb) {
-        const res = await fetchCanonicalScriptApi(scenarioId);
-        return res.script;
-      }
-      return (await fetchCanonicalScript(scenarioId, "assertion_spec")).data;
-    },
-    staleTime: 0,
-    refetchOnMount: "always",
-  });
-  const spec = (script as any)?.assertion_spec;
+  const spec = assertionSpec;
   const resultsWithDerived = useMemo(() =>
-    (results || []).map((r) => ({
-      ...r,
-      // Recalculate with this scenario's saved assertion spec so the summary
-      // badge and expanded KPI table cannot disagree.
-      derivedStatus: deriveStoredResultStatus({
+    (results || []).map((r) => {
+      // Spec still loading (undefined) or absent after fetch (null): keep
+      // parent/stored status. Deriving with no assertion_spec compares every
+      // extracted alias and falsely marks completed cases fail until reload.
+      if (spec === undefined || spec === null) {
+        const stored =
+          r.derivedStatus === "pass" || r.derivedStatus === "fail" || r.derivedStatus === "pending"
+            ? r.derivedStatus
+            : r.status === "pass" || r.status === "fail" || r.status === "pending"
+              ? r.status
+              : "pending";
+        return { ...r, derivedStatus: stored };
+      }
+      return {
+        ...r,
+        // Recalculate with this scenario's saved assertion spec so the summary
+        // badge and expanded KPI table cannot disagree.
+        derivedStatus: deriveStoredResultStatus({
           actual: r.actual,
           expected: r.expected,
           spec,
@@ -116,7 +119,8 @@ export function RunScenarioCard({
           diff: r.diff,
           fallbackStatus: r.status,
         }),
-    })),
+      };
+    }),
   [results, spec, scenarioType]);
 
   const [proposingId, setProposingId] = useState<string | null>(null);
@@ -208,7 +212,12 @@ export function RunScenarioCard({
       {open && (
         <div className="border-t border-border bg-secondary/20 p-3 space-y-3 text-xs">
           <ScenarioResultTable results={resultsWithDerived} scenarioType={scenarioType} spec={spec} />
-          <ScenarioKpiTolerancesReadOnly scenarioId={scenarioId} scenarioType={scenarioType} results={results} />
+          <ScenarioKpiTolerancesReadOnly
+            scenarioId={scenarioId}
+            scenarioType={scenarioType}
+            assertionSpec={assertionSpec}
+            results={results}
+          />
 
           {(() => {
             // Footer must reflect ALL combos on this card. Using results[0] alone
@@ -537,11 +546,23 @@ function RcaEditor({
   );
 }
 
-function ScenarioKpiTolerancesReadOnly({ scenarioId, scenarioType, results }: { scenarioId: string; scenarioType: string; results?: any[] }) {
+function ScenarioKpiTolerancesReadOnly({
+  scenarioId,
+  scenarioType,
+  assertionSpec,
+  results,
+}: {
+  scenarioId: string;
+  scenarioType: string;
+  assertionSpec?: any;
+  results?: any[];
+}) {
   const rtb = isRtbAuth();
+  // Prefer assertionSpec from RunDetail's shared fetch (RTB). Supabase fallback
+  // only when that prop was not provided.
   const { data: script } = useQuery({
     queryKey: ["scenario-tolerances", scenarioId],
-    enabled: !rtb,
+    enabled: !rtb && assertionSpec == null,
     queryFn: async () =>
       (await fetchCanonicalScript(scenarioId, "assertion_spec")).data,
   });
@@ -556,7 +577,12 @@ function ScenarioKpiTolerancesReadOnly({ scenarioId, scenarioType, results }: { 
     }
     return null;
   })();
-  const liveSpec = (script as any)?.assertion_spec || {};
+  const liveSpec =
+    (assertionSpec && typeof assertionSpec === "object" && Object.keys(assertionSpec).length
+      ? assertionSpec
+      : null) ||
+    (script as any)?.assertion_spec ||
+    {};
   const liveToleranceKpis =
     liveSpec.kpi_tolerances && typeof liveSpec.kpi_tolerances === "object"
       ? Object.keys(liveSpec.kpi_tolerances)
@@ -577,12 +603,19 @@ function ScenarioKpiTolerancesReadOnly({ scenarioId, scenarioType, results }: { 
     : "actual = reference";
 
   const isRefMatch = scenarioType === "reference_match";
+  const isValidOp = (o: any): o is string =>
+    o === "eq" || o === "lte" || o === "gte" || o === "gt" || o === "lt";
   let globalOp: string | undefined;
   if (isRefMatch) {
-    const ops = entries
-      .map(([, v]: any) => (typeof v === "object" ? v?.op : undefined))
-      .filter(Boolean);
-    globalOp = ops.length ? (ops.every((o) => o === ops[0]) ? ops[0] : undefined) : "eq";
+    // Match ScenarioDetail: assertion_spec.compare_op wins, then shared per-KPI op.
+    if (isValidOp(liveSpec.compare_op)) {
+      globalOp = liveSpec.compare_op;
+    } else {
+      const ops = entries
+        .map(([, v]: any) => (typeof v === "object" ? v?.op : undefined))
+        .filter(isValidOp);
+      globalOp = ops.length ? (ops.every((o) => o === ops[0]) ? ops[0] : undefined) : "eq";
+    }
   }
 
   return (

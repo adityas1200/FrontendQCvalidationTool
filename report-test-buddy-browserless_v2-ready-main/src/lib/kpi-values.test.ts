@@ -348,6 +348,11 @@ export function evalStoredKpiValue(
   return String(actual) === String(expected);
 }
 
+function isCountAliasKey(k: string) {
+  const n = normKpiKey(k);
+  return n === "count" || n === "recordcount" || /^rowcount/.test(n);
+}
+
 export function storedResultKpiNames(actual: any, expected: any, spec: any): string[] {
   const actualMap = unwrapStoredValues(actual);
   const expectedMap = unwrapStoredValues(expected);
@@ -362,20 +367,18 @@ export function storedResultKpiNames(actual: any, expected: any, spec: any): str
     ? currentToleranceKpis
     : configuredKpiNames(spec);
   const available = [...Object.keys(actualMap), ...Object.keys(expectedMap)].filter((k) => !isKpiValueNoise(k));
-  const configuredHasStoredValue = configured.some((k) =>
-    lookupStoredKpiValue(actualMap, k) !== undefined || lookupStoredKpiValue(expectedMap, k) !== undefined
-  );
   if (configured.length) return configured;
+  // Reference scripts often emit the same number under several labels
+  // (Count / Record Count / record_count / "Row Count" / subtab title).
+  // Without a configured list, keep one count row — not every alias.
   const fallback = Array.from(new Set(available)).filter((k) => !isKpiValueNoise(k));
-  const hasLegacyCountPair =
-    lookupStoredKpiValue(actualMap, "Count") !== undefined &&
-    lookupStoredKpiValue(expectedMap, "Count") !== undefined &&
-    fallback.some((k) => normKpiKey(k) === "count" || /^rowcount/.test(normKpiKey(k)));
-  if (!hasLegacyCountPair) return fallback;
-  return ["Count", ...fallback.filter((k) => {
-    const n = normKpiKey(k);
-    return n !== "count" && !/^rowcount/.test(n);
-  })];
+  const countAliases = fallback.filter(isCountAliasKey);
+  if (countAliases.length <= 1) return fallback;
+  const preferred =
+    countAliases.find((k) => /^rowcount$/i.test(normKpiKey(k))) ||
+    countAliases.find((k) => normKpiKey(k) === "count") ||
+    countAliases[0];
+  return [preferred, ...fallback.filter((k) => !isCountAliasKey(k))];
 }
 
 export function overallFromStoredKpiRows(rows: Array<{ pass: boolean | null | undefined }>): StoredResultStatus {

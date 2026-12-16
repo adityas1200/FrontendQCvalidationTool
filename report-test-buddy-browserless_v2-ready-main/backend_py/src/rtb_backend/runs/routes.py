@@ -70,6 +70,16 @@ def run_progress(
     return service.run_progress(db, run_id)
 
 
+@router.get("/api/v1/runs/{run_id}/assertion-specs")
+def run_assertion_specs(
+    run_id: UUID,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[dict[str, Any], Depends(require_user)],
+) -> dict[str, Any]:
+    """Batch assertion_spec map for all scenarios in the run (one round-trip)."""
+    return service.list_run_assertion_specs(db, run_id)
+
+
 @router.get("/api/v1/runs/{run_id}/results")
 def run_results(
     run_id: UUID,

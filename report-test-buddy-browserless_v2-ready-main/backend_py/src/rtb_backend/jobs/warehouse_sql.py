@@ -27,6 +27,7 @@ from rtb_backend.json_codec import json_dumps, normalize_warehouse_result
 from rtb_backend.jobs.payload import assert_payload_ids_only
 from rtb_backend.jobs.service import enqueue_job
 from rtb_backend.warehouse.probe import (
+    classify_snowflake_error,
     _build_connect_params,
     _load_saved_connector,
     _resolve_auth_mode,
@@ -296,9 +297,10 @@ def _real_snowflake_query(*, params: dict[str, Any], sql: str, limit: int) -> di
             "row_count": len(rows),
             "scalar": scalar,
         })
-    except Exception:
-        _log.info("warehouse_sql_query_failed")
-        return {"ok": False, "error": "network_failed"}
+    except Exception as exc:
+        code = classify_snowflake_error(exc)
+        _log.info("warehouse_sql_query_failed error=%s", code)
+        return {"ok": False, "error": code}
     finally:
         if cur is not None:
             try:

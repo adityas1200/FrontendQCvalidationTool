@@ -17,7 +17,11 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from rtb_backend.artifacts.store import artifact_key, get_artifact_store
-from rtb_backend.browserless.kpis import extract_kpis_from_run, flatten_stored_side
+from rtb_backend.browserless.kpis import (
+    extract_kpis_from_run,
+    flatten_stored_side,
+    status_from_kpi_maps,
+)
 from rtb_backend.jobs.combo_match import match_combination
 from rtb_backend.json_codec import json_dumps
 from rtb_backend.runs.sanitize import SUMMARY_ALLOWLIST
@@ -109,33 +113,8 @@ def _status_from_kpis(
     *,
     scrape_failed: bool,
 ) -> str:
-    if scrape_failed:
-        return "fail"
-    if not actual and not expected:
-        return "pending"
-    # Actual without expected (main script only) — incomplete, not a pass.
-    if not expected:
-        return "pending"
-    if not actual:
-        return "pending"
-    keys = set(actual) | set(expected)
-    if not keys:
-        return "pending"
-    for k in keys:
-        if str(k).startswith("__"):
-            continue
-        a, e = actual.get(k), expected.get(k)
-        if e is None:
-            continue
-        if a is None:
-            return "fail"
-        if str(a).strip() != str(e).strip():
-            try:
-                if float(str(a).replace(",", "")) != float(str(e).replace(",", "")):
-                    return "fail"
-            except ValueError:
-                return "fail"
-    return "pass"
+    """Delegate to shared KPI/trend status (incl. bare Weekly/Monthly/Quarterly scores)."""
+    return status_from_kpi_maps(actual, expected, scrape_failed=scrape_failed)
 
 
 def _summarize(rows: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:

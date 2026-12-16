@@ -2,7 +2,14 @@ import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { isRtbAuth } from "@/lib/authMode";
-import { cancelRun, deleteRun as deleteRunApi, fetchRunDeletePreview, fetchRuns, type RunRow } from "@/api/runs";
+import {
+  cancelRun,
+  deleteRun as deleteRunApi,
+  fetchRunDeletePreview,
+  fetchRunResults,
+  fetchRuns,
+  type RunRow,
+} from "@/api/runs";
 import { ApiError } from "@/api/client";
 import { fetchScreensTree } from "@/api/screens";
 import { AppLayout } from "@/components/AppLayout";
@@ -14,8 +21,13 @@ import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { XCircle, Trash2 } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
-import { fetchRunAssertionSpecs, fetchRunTestResults } from "@/lib/runTestResults";
-import { deriveRunResults, matchesRunOutcome, presentedRunStatus } from "@/lib/runPresentation";
+import { fetchRunAssertionSpecs, fetchRunAssertionSpecsForRun, fetchRunTestResults } from "@/lib/runTestResults";
+import {
+  countRunCases,
+  deriveRunResults,
+  matchesRunOutcome,
+  presentedRunStatus,
+} from "@/lib/runPresentation";
 
 function countsFromApiRun(run: RunRow) {
   const c = run.result_counts;
@@ -25,6 +37,28 @@ function countsFromApiRun(run: RunRow) {
     pending: c?.pending ?? 0,
     total: c?.total ?? 0,
   };
+}
+
+/** Re-derive Checks for runs whose API counts still leave pending rows — matches Run Detail. */
+async function refineRtbRunCounts(runIds: string[]) {
+  const out: Record<string, ReturnType<typeof countRunCases>> = {};
+  const chunkSize = 5;
+  for (let i = 0; i < runIds.length; i += chunkSize) {
+    const chunk = runIds.slice(i, i + chunkSize);
+    await Promise.all(
+      chunk.map(async (id) => {
+        const res = await fetchRunResults(id, { include_payloads: true, limit: 2000 });
+        const items = (res.items || []).map((row) => ({
+          ...row,
+          scenarios: { type: row.scenario_type },
+        }));
+        const scenarioIds = items.map((r) => String(r.scenario_id || ""));
+        const specs = await fetchRunAssertionSpecsForRun(id, scenarioIds);
+        out[id] = countRunCases(deriveRunResults(items, specs));
+      }),
+    );
+  }
+  return out;
 }
 
 export default function Runs() {
@@ -155,12 +189,33 @@ export default function Runs() {
     },
   });
 
+  // Remote/unpatched APIs leave payload-error rows as pending in result_counts while
+  // Run Detail promotes them to fail. Re-derive only those runs (same FE rules).
+  const pendingRefineIds = useMemo(
+    () =>
+      (runs || [])
+        .filter(
+          (r: RunRow) =>
+            !(r.summary as { parent_run_id?: string } | null)?.parent_run_id
+            && (r.result_counts?.pending ?? 0) > 0,
+        )
+        .map((r: RunRow) => r.id),
+    [runs],
+  );
+
+  const { data: rtbRefinedCounts } = useQuery({
+    queryKey: ["rtb-run-counts-refined", pendingRefineIds],
+    enabled: rtb && pendingRefineIds.length > 0,
+    staleTime: 30_000,
+    queryFn: () => refineRtbRunCounts(pendingRefineIds),
+  });
+
   const runMeta = rtb ? rtbRunMeta : runMetaSb;
   const resultsLoadingDisplay = rtb ? false : resultsLoading;
   const resultsErrorDisplay = rtb ? null : resultsError;
 
   const caseCounts = (run: any) => {
-    if (rtb) return countsFromApiRun(run as RunRow);
+    if (rtb) return rtbRefinedCounts?.[run.id] ?? countsFromApiRun(run as RunRow);
     const m = runMeta?.[run.id];
     const caseStatus = new Map<string, "pass" | "fail" | "pending">();
     for (const [scenarioId, statuses] of m?.cases || []) {
@@ -192,6 +247,10 @@ export default function Runs() {
   const filtered = useMemo(() => {
     const q = search.toLowerCase().trim();
     return (runs || []).filter((r: any) => {
+      // Brand (workstream) fan-out creates one child report run per screen with
+      // summary.parent_run_id. Those belong under the brand run detail — not as
+      // separate top-level rows on the Runs list.
+      if (r.summary?.parent_run_id) return false;
       const counts = caseCounts(r);
       if (!matchesRunOutcome(r, counts, status)) return false;
       const m = runMeta?.[r.id];

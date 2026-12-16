@@ -337,11 +337,221 @@ def test_runs_scope_rules_and_counts(app_client, database_url):
     assert done["result_counts"]["pass"] == 1
     assert done["result_counts"]["fail"] == 1
     assert done["result_counts"]["total"] == 2
-    # List must not embed per-result rows (counts come from SQL aggregate only).
+    # List must not embed per-result rows (counts are derived aggregates only).
     assert "results" not in done
     assert "actual" not in done
     assert set(done["summary"].keys()) <= SUMMARY_ALLOWLIST
     assert "password" not in (done["summary"] or {})
+
+
+def test_result_counts_use_derived_status_and_scenario_cases(app_client, database_url):
+    """Checks column: KPI-derived status + one count per scenario (not per combo row)."""
+    eng = _sa(database_url)
+    ids: dict[str, str] = {}
+    with eng.begin() as conn:
+        ws = conn.execute(
+            text(
+                "INSERT INTO public.workstreams (id, name) VALUES (gen_random_uuid(), 'Counts WS') RETURNING id"
+            )
+        ).scalar_one()
+        rid = conn.execute(
+            text(
+                """
+                INSERT INTO public.reports (id, name, url, workstream_id)
+                VALUES (gen_random_uuid(), 'Counts Report', 'https://example.invalid/c', :ws)
+                RETURNING id
+                """
+            ),
+            {"ws": str(ws)},
+        ).scalar_one()
+        s_stale = conn.execute(
+            text(
+                """
+                INSERT INTO public.scenarios (id, report_id, title, criticality, deferred)
+                VALUES (gen_random_uuid(), :rid, 'Stale Fail Now Pass', 'high', false)
+                RETURNING id
+                """
+            ),
+            {"rid": str(rid)},
+        ).scalar_one()
+        s_combo = conn.execute(
+            text(
+                """
+                INSERT INTO public.scenarios (id, report_id, title, criticality, deferred)
+                VALUES (gen_random_uuid(), :rid, 'Multi Combo Fail', 'medium', false)
+                RETURNING id
+                """
+            ),
+            {"rid": str(rid)},
+        ).scalar_one()
+        s_empty = conn.execute(
+            text(
+                """
+                INSERT INTO public.scenarios (id, report_id, title, criticality, deferred)
+                VALUES (gen_random_uuid(), :rid, 'Empty Extraction', 'low', false)
+                RETURNING id
+                """
+            ),
+            {"rid": str(rid)},
+        ).scalar_one()
+        s_bookkeeping = conn.execute(
+            text(
+                """
+                INSERT INTO public.scenarios (id, report_id, title, criticality, deferred)
+                VALUES (gen_random_uuid(), :rid, 'Bookkeeping Only', 'medium', false)
+                RETURNING id
+                """
+            ),
+            {"rid": str(rid)},
+        ).scalar_one()
+        s_blocked = conn.execute(
+            text(
+                """
+                INSERT INTO public.scenarios (id, report_id, title, criticality, deferred)
+                VALUES (gen_random_uuid(), :rid, 'Login Blocked Pending', 'high', false)
+                RETURNING id
+                """
+            ),
+            {"rid": str(rid)},
+        ).scalar_one()
+        run = conn.execute(
+            text(
+                """
+                INSERT INTO public.runs
+                  (id, scope_type, scope_id, status, trigger_source, started_at, finished_at)
+                VALUES (gen_random_uuid(), 'report', :rid, 'completed', 'manual', now(), now())
+                RETURNING id
+                """
+            ),
+            {"rid": str(rid)},
+        ).scalar_one()
+        ids["run"] = str(run)
+        # assertion_spec so Checks ignores expected-only diagnostics (FE Run Detail parity).
+        conn.execute(
+            text(
+                """
+                INSERT INTO public.scripts (id, scenario_id, playwright_code, assertion_spec)
+                VALUES (
+                  gen_random_uuid(), :sid, 'export default async () => ({})',
+                  '{"kpis": ["Blink TRx"], "kpi_tolerances": {"Blink TRx": {"value": 0, "unit": "pct", "op": "eq"}}}'::jsonb
+                )
+                """
+            ),
+            {"sid": str(s_bookkeeping)},
+        )
+        # Stored status=fail but payloads match → derived pass (Checks must not stay fail).
+        conn.execute(
+            text(
+                """
+                INSERT INTO public.test_results
+                  (id, run_id, scenario_id, status, expected, actual, created_at)
+                VALUES (
+                  gen_random_uuid(), :run, :sid, 'fail',
+                  '{"values": {"TRx Total": 10}}'::jsonb,
+                  '{"values": {"TRx Total": 10}}'::jsonb,
+                  now()
+                )
+                """
+            ),
+            {"run": str(run), "sid": str(s_stale)},
+        )
+        # Two combo rows for one scenario — Checks counts the scenario once.
+        conn.execute(
+            text(
+                """
+                INSERT INTO public.test_results
+                  (id, run_id, scenario_id, status, expected, actual, created_at)
+                VALUES
+                  (
+                    gen_random_uuid(), :run, :sid, 'fail',
+                    '{"values": {"kpi": 1}}'::jsonb,
+                    '{"values": {"kpi": 9}}'::jsonb,
+                    now()
+                  ),
+                  (
+                    gen_random_uuid(), :run, :sid, 'fail',
+                    '{"values": {"kpi": 1}}'::jsonb,
+                    '{"values": {"kpi": 8}}'::jsonb,
+                    now() + interval '1 second'
+                  )
+                """
+            ),
+            {"run": str(run), "sid": str(s_combo)},
+        )
+        # Non-canonical stored status must not inflate fail.
+        conn.execute(
+            text(
+                """
+                INSERT INTO public.test_results
+                  (id, run_id, scenario_id, status, expected, actual, created_at)
+                VALUES (
+                  gen_random_uuid(), :run, :sid, 'empty_extraction',
+                  '{}'::jsonb, '{}'::jsonb, now()
+                )
+                """
+            ),
+            {"run": str(run), "sid": str(s_empty)},
+        )
+        # Matching configured KPI + expected-only bookkeeping must count as pass.
+        conn.execute(
+            text(
+                """
+                INSERT INTO public.test_results
+                  (id, run_id, scenario_id, status, expected, actual, created_at)
+                VALUES (
+                  gen_random_uuid(), :run, :sid, 'fail',
+                  '{"values": {"Blink TRx": 341, "kpis_read": "6/14", "script_version": "v1"}}'::jsonb,
+                  '{"values": {"Blink TRx": 341}}'::jsonb,
+                  now()
+                )
+                """
+            ),
+            {"run": str(run), "sid": str(s_bookkeeping)},
+        )
+        # Stored pending + payload error → fail (FE Run Detail parity for Checks).
+        conn.execute(
+            text(
+                """
+                INSERT INTO public.test_results
+                  (id, run_id, scenario_id, status, expected, actual, created_at)
+                VALUES (
+                  gen_random_uuid(), :run, :sid, 'pending',
+                  '{"values": {}}'::jsonb,
+                  '{"error": "login_blocked", "values": {}}'::jsonb,
+                  now()
+                )
+                """
+            ),
+            {"run": str(run), "sid": str(s_blocked)},
+        )
+    eng.dispose()
+
+    _login(app_client, database_url, email="counts-derive@example.com")
+    listed = app_client.get("/api/v1/runs", params={"limit": 100})
+    assert listed.status_code == 200
+    row = next(x for x in listed.json()["items"] if x["id"] == ids["run"])
+    assert row["result_counts"] == {"pass": 2, "fail": 2, "pending": 1, "total": 5}
+
+    # Results list status for the stale row must also be pass (same derivation).
+    results = app_client.get(f"/api/v1/runs/{ids['run']}/results")
+    assert results.status_code == 200
+    by_title = {x["scenario_title"]: x["status"] for x in results.json()["items"]}
+    assert by_title["Stale Fail Now Pass"] == "pass"
+    assert by_title["Empty Extraction"] == "pending"
+    assert by_title["Login Blocked Pending"] == "fail"
+
+    # Batch assertion-specs: one round-trip for the run (FE Run Detail parity).
+    specs = app_client.get(f"/api/v1/runs/{ids['run']}/assertion-specs")
+    assert specs.status_code == 200
+    body = specs.json()
+    assert body["run_id"] == ids["run"]
+    assert isinstance(body["specs"], dict)
+    # Bookkeeping scenario has a coded script with kpi_tolerances.
+    bookkeeping_specs = [
+        v for v in body["specs"].values()
+        if isinstance(v, dict) and "Blink TRx" in (v.get("kpi_tolerances") or {})
+    ]
+    assert bookkeeping_specs, "expected Blink TRx tolerance from seeded script"
 
 
 def test_run_results_omit_payloads_and_strip_secrets(app_client, database_url):
@@ -413,6 +623,10 @@ def test_summary_allowlist_exact_keys():
             "in_progress",
             "source",
             "created_by",
+            "parent_run_id",
+            "concurrency",
+            "schedule_id",
+            "comparator",
         }
     )
     cleaned = allowlist_summary(
@@ -421,6 +635,7 @@ def test_summary_allowlist_exact_keys():
             "fail": 0,
             "password": "leak",
             "extra": "drop-me",
+            "parent_run_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
             "reports": {
                 "r1": {"status": "pass", "name": "A", "password": "no", "secret": "no"}
             },
@@ -429,6 +644,7 @@ def test_summary_allowlist_exact_keys():
     assert cleaned == {
         "pass": 1,
         "fail": 0,
+        "parent_run_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
         "reports": {"r1": {"status": "pass", "name": "A"}},
     }
 
@@ -573,3 +789,98 @@ def test_progress_endpoint(app_client, database_url):
     body = r.json()
     assert body["status"] == "completed"
     assert body["result_counts_by_status"]["total"] == 2
+
+
+def test_brand_parent_rolls_up_child_report_results(app_client, database_url):
+    """Workstream fan-out stores results on child report runs — parent must surface them."""
+    eng = _sa(database_url)
+    with eng.begin() as conn:
+        ws = conn.execute(
+            text(
+                "INSERT INTO public.workstreams (id, name) "
+                "VALUES (gen_random_uuid(), 'Brand Parent WS') RETURNING id"
+            )
+        ).scalar_one()
+        report = conn.execute(
+            text(
+                """
+                INSERT INTO public.reports (id, name, url, workstream_id)
+                VALUES (gen_random_uuid(), 'Geography Details', 'https://example.invalid/g', :ws)
+                RETURNING id
+                """
+            ),
+            {"ws": str(ws)},
+        ).scalar_one()
+        scenario = conn.execute(
+            text(
+                """
+                INSERT INTO public.scenarios (id, report_id, title, criticality, deferred)
+                VALUES (gen_random_uuid(), :rid, 'Geography Details Grid', 'medium', false)
+                RETURNING id
+                """
+            ),
+            {"rid": str(report)},
+        ).scalar_one()
+        parent = conn.execute(
+            text(
+                """
+                INSERT INTO public.runs
+                  (id, scope_type, scope_id, trigger_source, status, started_at, summary)
+                VALUES (
+                  gen_random_uuid(), 'workstream', :ws, 'manual', 'running', now(),
+                  jsonb_build_object('child_count', 1, 'in_progress', true)
+                )
+                RETURNING id
+                """
+            ),
+            {"ws": str(ws)},
+        ).scalar_one()
+        child = conn.execute(
+            text(
+                """
+                INSERT INTO public.runs
+                  (id, scope_type, scope_id, trigger_source, status, started_at, finished_at, summary)
+                VALUES (
+                  gen_random_uuid(), 'report', :rid, 'manual', 'completed', now(), now(),
+                  jsonb_build_object('parent_run_id', CAST(:pid AS text), 'pass', 1, 'fail', 0, 'total', 1)
+                )
+                RETURNING id
+                """
+            ),
+            {"rid": str(report), "pid": str(parent)},
+        ).scalar_one()
+        tr = conn.execute(
+            text(
+                """
+                INSERT INTO public.test_results
+                  (id, run_id, scenario_id, status, expected, actual, created_at)
+                VALUES (
+                  gen_random_uuid(), :run, :sid, 'pass',
+                  '{"values": {"Geography Details": {"rows": [{"Key": "A", "NBRx Total": "1"}]}}}'::jsonb,
+                  '{"values": {"Geography Details": {"rows": [{"Key": "A", "NBRx Total": "1"}]}}}'::jsonb,
+                  now()
+                )
+                RETURNING id
+                """
+            ),
+            {"run": str(child), "sid": str(scenario)},
+        ).scalar_one()
+    eng.dispose()
+
+    _login(app_client, database_url, email="brand-rollup@example.com")
+    parent_id = str(parent)
+    detail = app_client.get(f"/api/v1/runs/{parent_id}")
+    assert detail.status_code == 200
+    assert detail.json()["result_counts"] == {"pass": 1, "fail": 0, "pending": 0, "total": 1}
+
+    results = app_client.get(f"/api/v1/runs/{parent_id}/results")
+    assert results.status_code == 200
+    items = results.json()["items"]
+    assert len(items) == 1
+    assert items[0]["scenario_title"] == "Geography Details Grid"
+    assert items[0]["status"] == "pass"
+    assert items[0]["run_id"] == str(child)
+
+    one = app_client.get(f"/api/v1/runs/{parent_id}/results/{tr}")
+    assert one.status_code == 200
+    assert one.json()["status"] == "pass"

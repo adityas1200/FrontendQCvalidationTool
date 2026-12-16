@@ -17,7 +17,6 @@ import { isRtbAuth } from "@/lib/authMode";
 import { createWorkstream, fetchScreensTree } from "@/api/screens";
 import {
   createApiToken,
-  createBrowserRuntime,
   createCredential,
   createGlobalSchedule,
   createLlmProvider,
@@ -27,7 +26,6 @@ import {
   deleteWarehouse,
   listAgentModels,
   listApiTokens,
-  listBrowserRuntimes,
   listCredentials,
   listGlobalSchedules,
   listLlmProviders,
@@ -57,7 +55,7 @@ export default function Settings() {
   const [params, setParams] = useSearchParams();
   const rtb = isRtbAuth();
   const tab = params.get("tab") || "llm";
-  const safeTab = rtb && tab === "api" ? "llm" : tab;
+  const safeTab = rtb && (tab === "api" || tab === "browser") ? "llm" : tab === "browser" ? "llm" : tab;
   return (
     <AppLayout>
       <div className="p-8 space-y-4">
@@ -68,8 +66,6 @@ export default function Settings() {
             <TabsTrigger value="agents">Agent Models</TabsTrigger>
             <TabsTrigger value="warehouse">Warehouses</TabsTrigger>
             <TabsTrigger value="creds">Screen Credentials</TabsTrigger>
-            <TabsTrigger value="browser">Browser Runtime</TabsTrigger>
-            
             <TabsTrigger value="schedule">Schedules</TabsTrigger>
             {!rtb && <TabsTrigger value="api">External Triggers</TabsTrigger>}
             <TabsTrigger value="org">Reports</TabsTrigger>
@@ -78,8 +74,6 @@ export default function Settings() {
           <TabsContent value="agents"><AgentsTab /></TabsContent>
           <TabsContent value="warehouse"><WarehouseTab /></TabsContent>
           <TabsContent value="creds"><CredsTab /></TabsContent>
-          <TabsContent value="browser"><BrowserTab /></TabsContent>
-          
           <TabsContent value="schedule"><SchedulesTab /></TabsContent>
           {!rtb && <TabsContent value="api"><ApiTab /></TabsContent>}
           <TabsContent value="org"><OrgTab /></TabsContent>
@@ -852,51 +846,6 @@ function CredsTab() {
   );
 }
 
-function BrowserTab() {
-  const qc = useQueryClient();
-  const rtb = isRtbAuth();
-  const { data } = useQuery({
-    queryKey: ["br", rtb],
-    queryFn: async () => {
-      if (rtb) return listBrowserRuntimes();
-      return (await supabase.from("browser_runtime").select("*")).data ?? [];
-    },
-  });
-  const [name, setName] = useState(""); const [provider, setProvider] = useState("browserless"); const [secret, setSecret] = useState("BROWSER_WS_ENDPOINT");
-  const add = async () => {
-    if (rtb) {
-      try {
-        await createBrowserRuntime({ name, provider, ws_endpoint_secret_ref: secret });
-      } catch (e: any) {
-        return toast.error(e?.code || e?.message || "Save failed");
-      }
-    } else {
-      await supabase.from("browser_runtime").insert({ name, provider, ws_endpoint_secret_ref: secret });
-    }
-    qc.invalidateQueries({ queryKey: ["br"] }); toast.success("Saved. Add a secret with that name to point at your CDP endpoint.");
-  };
-  return (
-    <div className="space-y-4 mt-4">
-      <Card><CardContent className="pt-4 space-y-2">
-        <div className="text-sm text-muted-foreground">Configure a hosted Playwright/CDP endpoint (Browserless, Browserbase, AWS Fargate, self-hosted) for live scraping and the headed script-debug stream.</div>
-        <div className="text-sm text-muted-foreground">Parallelism is set on Screens (<span className="mono">N parallel screens</span> for Run report) and on a screen (<span className="mono">N parallel scenarios</span> for Run suite), or <span className="mono">ORCHESTRATE_CONCURRENCY</span> in <span className="mono">.env</span> (default 3). Browserless <span className="mono">CONCURRENT</span> should be at least as high so extra sessions queue instead of failing.</div>
-        <Input placeholder="Name" value={name} onChange={(e) => setName(e.target.value)} />
-        <Input placeholder="Provider (browserless|browserbase|fargate|custom)" value={provider} onChange={(e) => setProvider(e.target.value)} />
-        <Input placeholder="WS endpoint secret name" value={secret} onChange={(e) => setSecret(e.target.value)} />
-        <Button onClick={add}>Add</Button>
-      </CardContent></Card>
-      {(data || []).map((b: any) => (
-        <div key={b.id} className="border border-border rounded p-3 text-sm">
-          {b.name}{" "}
-          <span className="mono text-xs text-muted-foreground">
-            · {b.provider} · {rtb ? (b.has_ws_secret ? "ws secret set" : "no ws secret") : `secret:${b.ws_endpoint_secret_ref}`}
-          </span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
 function SchedulesTab() {
   const qc = useQueryClient();
   const rtb = isRtbAuth();
@@ -921,7 +870,7 @@ function SchedulesTab() {
       return (await supabase.from("reports").select("id,name")).data ?? [];
     },
   });
-  const [scope, setScope] = useState<"workstream" | "report">("report");
+  const [scope, setScope] = useState<"workstream" | "report">("workstream");
   const [scopeId, setScopeId] = useState("");
   const [cron, setCron] = useState("0 7 * * 1-5");
   const targets = scope === "workstream" ? workstreams : reports;
@@ -944,8 +893,8 @@ function SchedulesTab() {
         <Select value={scope} onValueChange={(v: any) => { setScope(v); setScopeId(""); }}>
           <SelectTrigger><SelectValue /></SelectTrigger>
           <SelectContent>
-            <SelectItem value="report">Screen</SelectItem>
             <SelectItem value="workstream">Report</SelectItem>
+            <SelectItem value="report">Screen</SelectItem>
           </SelectContent>
         </Select>
         <Select value={scopeId} onValueChange={setScopeId}>

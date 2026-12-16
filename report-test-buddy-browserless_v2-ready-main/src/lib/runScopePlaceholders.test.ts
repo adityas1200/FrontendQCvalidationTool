@@ -25,4 +25,15 @@ describe("runningScopePlaceholders", () => {
   it("stops creating placeholders when the run is terminal", () => {
     expect(runningScopePlaceholders({ ...run, status: "failed" }, [], scenarios, "run-1")).toEqual([]);
   });
+
+  it("drops placeholders for scenarios that already have a child pass/fail result", () => {
+    const stubs = runningScopePlaceholders(
+      run,
+      [{ scenario_id: "a" }, { scenario_id: "b" }],
+      scenarios,
+      "run-1",
+    );
+    expect(stubs).toHaveLength(1);
+    expect(stubs[0].scenario_id).toBe("c");
+  });
 });

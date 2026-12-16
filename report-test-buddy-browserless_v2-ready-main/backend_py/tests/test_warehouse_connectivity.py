@@ -11,11 +11,42 @@ from sqlalchemy import create_engine, text
 from rtb_backend.errors import ApiError
 from rtb_backend.warehouse import probe as probe_mod
 from rtb_backend.warehouse.host import resolve_allowed_snowflake_host
-from rtb_backend.warehouse.probe import set_snowflake_probe_override, soft
+from rtb_backend.warehouse.probe import (
+    classify_snowflake_error,
+    set_snowflake_probe_override,
+    soft,
+)
 from rtb_backend.warehouse.secrets import resolve_secret_for_warehouse_test
 from tests.helpers import insert_user, login
 
 CSRF = {"X-RTB-Request": "1"}
+
+
+def test_classify_snowflake_error_safe_codes():
+    class Boom(Exception):
+        pass
+
+    assert classify_snowflake_error(Boom("Name or service not known")) == "network_failed"
+    assert classify_snowflake_error(Boom("250001: Incorrect username or password was specified")) == "auth_failed"
+    assert classify_snowflake_error(Boom("JWT token is invalid")) == "auth_failed"
+    assert classify_snowflake_error(Boom("connection timed out")) == "timeout"
+    # IP allowlist / network policy — must not look like bad credentials.
+    assert (
+        classify_snowflake_error(
+            Boom(
+                "250001: IP [52.1.2.3] is not allowed to access Snowflake. "
+                "Contact your local security administrator."
+            )
+        )
+        == "ip_not_allowed"
+    )
+    # Ambiguous 250001 connect failure → network, not auth.
+    assert (
+        classify_snowflake_error(
+            Boom("250001: Could not connect to Snowflake backend after 2 attempt(s)")
+        )
+        == "network_failed"
+    )
 
 
 def _sa(url: str):

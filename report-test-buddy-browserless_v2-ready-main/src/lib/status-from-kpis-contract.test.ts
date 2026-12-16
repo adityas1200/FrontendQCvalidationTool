@@ -68,6 +68,91 @@ describe("pending vs pass when reference dumps extra keys", () => {
   });
 });
 
+describe("reference values nested under combo key null", () => {
+  const actual = {
+    values: {
+      "Call Activity WE": "Dec 11 - 2026",
+      "Claims ME": "Sep 30 - 2026",
+      "Sales (NBRx)": "Nov 13 - 2026",
+    },
+  };
+  const expected = {
+    source: "reference_script",
+    combo_id: null,
+    values: {
+      null: {
+        "Call Activity WE": "Dec 11 - 2026",
+        "Claims ME": "Sep 30 - 2026",
+        "Refresh Date": "Dec 14 - 2026",
+        "Sales (NBRx)": "Nov 13 - 2026",
+        "Sales (NRx & TRx)": "Nov 27 - 2026",
+      },
+    },
+  };
+  const spec = {
+    kpis: ["Call Activity WE", "Claims ME", "Sales (NBRx)"],
+    kpi_tolerances: {
+      "Call Activity WE": { value: 0, unit: "pct", op: "eq" },
+      "Claims ME": { value: 0, unit: "pct", op: "eq" },
+      "Sales (NBRx)": { value: 0, unit: "pct", op: "eq" },
+    },
+  };
+
+  it("unwrap flattens values.null into KPI leaves", () => {
+    const map = unwrapStoredValues(expected);
+    expect(map["Call Activity WE"]).toBe("Dec 11 - 2026");
+    expect(map["Claims ME"]).toBe("Sep 30 - 2026");
+    expect(map["Sales (NBRx)"]).toBe("Nov 13 - 2026");
+    expect(map.null).toBeUndefined();
+  });
+
+  it("Refresh Date Validations is pass when configured dates match", () => {
+    expect(deriveStoredResultStatus({
+      actual,
+      expected,
+      spec,
+      scenarioType: "reference_match",
+      fallbackStatus: "fail",
+    })).toBe("pass");
+  });
+});
+
+describe("Geography grid reference diagnostics must not keep result pending", () => {
+  const grid = {
+    rows: [
+      { Key: "AA - East", "NBRx Total": "1,460.0", "TRx Total": "18,077.0" },
+      { Key: "AC - West", "NBRx Total": "1,378.0", "TRx Total": "17,333.2" },
+    ],
+  };
+  const actual = { values: { "Geography Details": grid } };
+  const expected = {
+    source: "reference_script",
+    values: {
+      "Geography Details": grid,
+      subtab: { ms: 0 },
+      metrics_check: { applied: "OK", ms: 3389 },
+      load_after_filters: { ms: 1386 },
+    },
+  };
+
+  it("unwrap drops reference diagnostic objects and keeps the grid", () => {
+    const map = unwrapStoredValues(expected);
+    expect(map["Geography Details"]).toEqual(grid);
+    expect(map.subtab).toBeUndefined();
+    expect(map.metrics_check).toBeUndefined();
+    expect(map.load_after_filters).toBeUndefined();
+  });
+
+  it("deriveStoredResultStatus is pass when grids match despite diagnostics", () => {
+    expect(deriveStoredResultStatus({
+      actual,
+      expected,
+      scenarioType: "reference_match",
+      fallbackStatus: "fail",
+    })).toBe("pass");
+  });
+});
+
 describe("results_by_id nested actual.values must not become phantom KPIs", () => {
   const actual = {
     values: {
@@ -114,6 +199,37 @@ describe("main-only extract (actual without expected)", () => {
       spec: { kpi_tolerances: { "NBRx Total": { value: 0, unit: "pct", op: "eq" } } },
       fallbackStatus: "pass",
     })).toBe("pending");
+  });
+});
+
+describe("trend bare grain scores", () => {
+  it("deriveStoredResultStatus is pass for Weekly/Monthly/Quarterly=1", () => {
+    expect(deriveStoredResultStatus({
+      actual: { values: { Weekly: 1, Monthly: 1, Quarterly: 1 } },
+      expected: { source: "none", values: {}, row: null, where_clause: null },
+      scenarioType: "trend",
+      fallbackStatus: "pending",
+    })).toBe("pass");
+  });
+
+  it("deriveStoredResultStatus is pass for Trend check scores (headless)", () => {
+    expect(deriveStoredResultStatus({
+      actual: {
+        source: "manual_headless",
+        values: {
+          Weekly: 1,
+          Monthly: 1,
+          Quarterly: 1,
+          "Trend check": 1,
+          "Trend check Weekly": 1,
+          "Trend check Monthly": 1,
+          "Trend check Quarterly": 1,
+        },
+      },
+      expected: { source: "manual_headless", values: {} },
+      scenarioType: "trend",
+      fallbackStatus: "pending",
+    })).toBe("pass");
   });
 });
 

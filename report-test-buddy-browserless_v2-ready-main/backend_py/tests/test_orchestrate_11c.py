@@ -287,6 +287,74 @@ def test_finalize_pass_fail_rollup(database_url):
         db.close()
 
 
+def test_finalize_uses_derived_pass_over_stale_stored_fail(database_url):
+    """Stale test_results.status=fail with matching KPI payloads → completed."""
+    eng = _sa(database_url)
+    with eng.begin() as conn:
+        ws = uuid4()
+        rid = uuid4()
+        sid = uuid4()
+        run = uuid4()
+        conn.execute(
+            text("INSERT INTO public.workstreams (id, name) VALUES (:id, 'W-derive')"),
+            {"id": str(ws)},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO public.reports (id, name, url, workstream_id) "
+                "VALUES (:id, 'R', 'https://x', :ws)"
+            ),
+            {"id": str(rid), "ws": str(ws)},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO public.scenarios (id, title, report_id, type, status) "
+                "VALUES (:id, 'S', :rid, 'warehouse_match', 'active')"
+            ),
+            {"id": str(sid), "rid": str(rid)},
+        )
+        conn.execute(
+            text(
+                """
+                INSERT INTO public.runs
+                  (id, scope_type, scope_id, trigger_source, status, summary)
+                VALUES (:id, 'report', :sid, 'manual', 'running', CAST(:sum AS jsonb))
+                """
+            ),
+            {"id": str(run), "sid": str(rid), "sum": json.dumps({"concurrency": 1})},
+        )
+        payload = json.dumps({"values": {"NBRx Total": 10}})
+        for _ in range(2):
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO public.test_results
+                      (id, run_id, scenario_id, status, actual, expected)
+                    VALUES (
+                      gen_random_uuid(), :r, :s, 'fail',
+                      CAST(:a AS jsonb), CAST(:e AS jsonb)
+                    )
+                    """
+                ),
+                {"r": str(run), "s": str(sid), "a": payload, "e": payload},
+            )
+    eng.dispose()
+    db = get_session_factory()()
+    try:
+        assert finalize_run(db, str(run)) == "completed"
+        db.commit()
+        status = db.execute(
+            text("SELECT status, summary FROM public.runs WHERE id = CAST(:id AS uuid)"),
+            {"id": str(run)},
+        ).mappings().one()
+        assert status["status"] == "completed"
+        summary = _j(status["summary"])
+        assert summary["pass"] == 2
+        assert summary["fail"] == 0
+    finally:
+        db.close()
+
+
 def test_two_children_finalize_no_double_count(database_url):
     """Two workers finalize same run — advisory lock + CAS → one terminal status."""
     eng = _sa(database_url)

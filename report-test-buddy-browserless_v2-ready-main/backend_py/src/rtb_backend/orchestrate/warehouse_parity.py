@@ -420,7 +420,13 @@ def project_actual_for_comparison(
     directly for a configured case: it creates a fresh ``actualMap`` by iterating
     ``comparisonKpiLabels``. When no labels are configured it falls back to the raw
     scraped keys, so retain that exact fallback rather than adding Python-only filtering.
+
+    Trend scripts also attach ``grains`` / ``periods`` / ``Trend check *`` on the combo
+    row. Those must survive projection so Latest result can show period labels — not
+    only bare Weekly/Monthly/Quarterly scores.
     """
+    from rtb_backend.browserless.kpis import TREND_KEEP_KEYS
+
     labels = list(comparison_labels) if comparison_labels else list(scraped.keys())
     actual: dict[str, Any] = {}
     for label in labels:
@@ -438,6 +444,12 @@ def project_actual_for_comparison(
             actual[label] = raw.strip()
         else:
             actual[label] = to_num(raw)
+    for key in TREND_KEEP_KEYS:
+        if key not in actual and scraped.get(key) is not None:
+            actual[key] = scraped[key]
+    for key, val in scraped.items():
+        if str(key).startswith("Trend check") and key not in actual and val is not None:
+            actual[key] = val
     return actual
 
 

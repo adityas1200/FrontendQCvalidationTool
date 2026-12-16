@@ -29,8 +29,9 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Link } from "react-router-dom";
 import React, { useMemo, useState } from "react";
 import { toast } from "sonner";
-import { Play, Plus, Pencil, Trash2, ExternalLink, Loader2, Download, Copy } from "lucide-react";
+import { Play, Plus, Pencil, Trash2, ExternalLink, Loader2, Download, Copy, CalendarClock } from "lucide-react";
 import { ConcurrencySelect, useOrchestrateConcurrency } from "@/components/ConcurrencySelect";
+import { ReportScheduleEditor } from "@/components/ScheduleEditor";
 import { exportScreensToExcel } from "@/lib/exportScreensExcel";
 import { duplicateReport, duplicateWorkstream } from "@/lib/duplicateEntities";
 import { deleteReport, deleteWorkstream, deleteReportConfirm, deleteWorkstreamConfirm } from "@/lib/deleteEntities";
@@ -45,6 +46,7 @@ export default function Reports() {
   const [wsId, setWsId] = useState("all");
   const [exporting, setExporting] = useState(false);
   const [editWorkstream, setEditWorkstream] = useState<{ id: string; name: string } | null>(null);
+  const [scheduleWorkstream, setScheduleWorkstream] = useState<{ id: string; name: string } | null>(null);
   const [dupingWsId, setDupingWsId] = useState<string | null>(null);
   const { concurrency, setConcurrency } = useOrchestrateConcurrency();
   const executionLocks = useExecutionLocks();
@@ -296,6 +298,14 @@ export default function Reports() {
                     <Button
                       size="sm"
                       variant="ghost"
+                      title="Schedule this report (all screens)"
+                      onClick={() => setScheduleWorkstream(w)}
+                    >
+                      <CalendarClock className="h-3 w-3" />
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
                       title="Duplicate report including screens, test cases, saved scripts, mappings, and filter combinations"
                       disabled={dupingWsId === w.id}
                       onClick={async () => {
@@ -394,6 +404,22 @@ export default function Reports() {
           open={!!editWorkstream}
           onOpenChange={(open) => { if (!open) setEditWorkstream(null); }}
         />
+        <Dialog
+          open={!!scheduleWorkstream}
+          onOpenChange={(open) => { if (!open) setScheduleWorkstream(null); }}
+        >
+          <DialogContent className="max-w-3xl max-h-[90vh] overflow-y-auto">
+            <DialogHeader>
+              <DialogTitle>Schedule report</DialogTitle>
+            </DialogHeader>
+            {scheduleWorkstream && (
+              <ReportScheduleEditor
+                workstreamId={scheduleWorkstream.id}
+                reportName={scheduleWorkstream.name}
+              />
+            )}
+          </DialogContent>
+        </Dialog>
       </div>
     </AppLayout>
   );

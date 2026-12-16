@@ -16,8 +16,8 @@ import { countRunCases, deriveRunResults, presentedRunStatus } from "@/lib/runPr
 import { Button } from "@/components/ui/button";
 import { XCircle, Trash2 } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
-import { fetchRunAssertionSpecs, fetchRunTestResults } from "@/lib/runTestResults";
-import { fetchCanonicalScriptApi } from "@/api/scenarios";
+import { fetchRunAssertionSpecs, fetchRunAssertionSpecsForRun, fetchRunTestResults } from "@/lib/runTestResults";
+import { SCENARIO_SCRIPT_STALE_MS } from "@/lib/scenarioScriptQuery";
 import { effectiveRunBounds } from "@/lib/runTiming";
 import { runningScopePlaceholders } from "@/lib/runScopePlaceholders";
 
@@ -172,17 +172,30 @@ export default function RunDetail() {
     ),
   ], [results, scopeScenarios, scopeScenariosFailed, id, run]);
 
+  // Sorted stable ids — growing mid-run only adds queries; does not refetch peers.
   const scenarioIds = useMemo(
-    () => Array.from(new Set((merged || []).map((result: any) => result.scenario_id).filter(Boolean))),
+    () =>
+      Array.from(
+        new Set((merged || []).map((result: any) => result.scenario_id).filter(Boolean)),
+      ).sort() as string[],
     [merged],
   );
-  const { data: assertionSpecs } = useQuery({
-    queryKey: ["run-assertion-specs", id, scenarioIds.join(",")],
-    enabled: !rtb && scenarioIds.length > 0,
-    queryFn: () => fetchRunAssertionSpecs(scenarioIds),
-    staleTime: 0,
-    refetchOnMount: "always",
+  // One GET /runs/{id}/assertion-specs (fallback: per-scenario scripts on older APIs).
+  const {
+    data: assertionSpecs = {},
+    isFetched: assertionSpecsFetched,
+  } = useQuery({
+    queryKey: ["run-assertion-specs", id, rtb, scenarioIds.join(",")],
+    enabled: !!id && scenarioIds.length > 0,
+    staleTime: SCENARIO_SCRIPT_STALE_MS,
+    queryFn: async () => {
+      if (rtb && id) return fetchRunAssertionSpecsForRun(id, scenarioIds);
+      return fetchRunAssertionSpecs(scenarioIds);
+    },
   });
+  // Specs gate: deriving with {} compares every actual/expected key and coerces
+  // unmatched rows to fail, so the status bar flashes all-failed until specs land.
+  const assertionSpecsReady = scenarioIds.length === 0 || assertionSpecsFetched;
 
   const workstreams = useMemo(() => {
     const m = new Map<string, string>();
@@ -203,8 +216,17 @@ export default function RunDetail() {
   }, [merged, wsId]);
 
   const withDerivedStatus = useMemo(() => {
+    if (!assertionSpecsReady) {
+      return (merged || []).map((row: any) => {
+        const stored =
+          row.status === "pass" || row.status === "fail" || row.status === "pending"
+            ? row.status
+            : "pending";
+        return { ...row, derivedStatus: stored, executionOutcome: stored };
+      });
+    }
     return deriveRunResults(merged || [], assertionSpecs);
-  }, [merged, assertionSpecs]);
+  }, [merged, assertionSpecs, assertionSpecsReady]);
 
   const filtered = useMemo(() => {
     const q = search.toLowerCase().trim();
@@ -232,7 +254,6 @@ export default function RunDetail() {
     return countRunCases(reportId === "all" ? withDerivedStatus
       : withDerivedStatus.filter((r: any) => r.scenarios?.report_id === reportId));
   }, [withDerivedStatus, reportId]);
-  const storedSummary = (run as any)?.summary || {};
   // Header totals are case/scenario totals. Filter combinations remain visible
   // inside each case card but do not inflate the run counters.
   const displayedCounts = counts;
@@ -241,30 +262,6 @@ export default function RunDetail() {
     () => effectiveRunBounds(run as any, results || []),
     [run, results],
   );
-  const reportOutcomes: Record<string, any> = storedSummary.reports || {};
-  const failedReportIds = Object.keys(reportOutcomes).filter((rid) => reportOutcomes[rid]?.status === "error");
-  const failedReportNamesFromSummary = useMemo(() => {
-    if (!rtb) return null;
-    const reportsMap = storedSummary.reports || {};
-    return Object.fromEntries(
-      Object.entries(reportsMap).map(([rid, meta]: [string, any]) => [
-        rid,
-        meta?.name || rid.slice(0, 8),
-      ]),
-    );
-  }, [rtb, storedSummary.reports]);
-
-  const { data: failedReportNamesSb } = useQuery({
-    queryKey: ["run-failed-report-names", id, failedReportIds.join(",")],
-    enabled: !rtb && failedReportIds.length > 0,
-    queryFn: async () => {
-      const { data } = await supabase.from("reports").select("id, name").in("id", failedReportIds);
-      return Object.fromEntries((data || []).map((r: any) => [r.id, r.name]));
-    },
-  });
-
-  const failedReportNames = rtb ? failedReportNamesFromSummary || {} : failedReportNamesSb;
-
   return (
     <AppLayout>
       <div className="p-8 space-y-6">
@@ -386,32 +383,6 @@ export default function RunDetail() {
           </div>
         </div>
 
-        {failedReportIds.length > 0 && (
-          <Card className="border-destructive/40 bg-destructive/5">
-            <CardContent className="p-3 space-y-2 text-sm">
-              <div className="font-medium text-destructive">
-                {failedReportIds.length} of {Number(storedSummary.child_count) || Object.keys(reportOutcomes).length} reports failed to finish
-              </div>
-              <ul className="space-y-1">
-                {failedReportIds.map((rid) => (
-                  <li key={rid} className="flex flex-col">
-                    <button
-                      type="button"
-                      className="text-left font-medium text-foreground hover:underline"
-                      onClick={() => navigate(`/reports/${rid}`)}
-                    >
-                      {failedReportNames?.[rid] || rid.slice(0, 8)}
-                    </button>
-                    {reportOutcomes[rid]?.error && (
-                      <span className="text-xs text-muted-foreground break-words">{String(reportOutcomes[rid].error)}</span>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            </CardContent>
-          </Card>
-        )}
-
         {(run as any)?.summary?.error && !(results || []).length && (
           <Card className="border-destructive/40 bg-destructive/5">
             <CardContent className="p-3 text-sm text-destructive">
@@ -472,7 +443,7 @@ export default function RunDetail() {
         <Card>
           <CardContent className="p-2 space-y-1">
             {(() => {
-              // Group filtered results by scenario_id, preserving first-seen order
+              // Group filtered results by scenario_id; failed cases first on brand runs.
               const order: string[] = [];
               const groups = new Map<string, any[]>();
               for (const r of filtered as any[]) {
@@ -482,6 +453,15 @@ export default function RunDetail() {
                 }
                 groups.get(r.scenario_id)!.push(r);
               }
+              order.sort((a, b) => {
+                const rank = (sid: string) => {
+                  const rows = groups.get(sid) || [];
+                  if (rows.some((r) => r.derivedStatus === "fail")) return 0;
+                  if (rows.some((r) => r.derivedStatus === "pending")) return 1;
+                  return 2;
+                };
+                return rank(a) - rank(b);
+              });
               return order.map((sid) => {
                 const group = groups.get(sid)!;
                 const s = group[0].scenarios;
@@ -495,6 +475,16 @@ export default function RunDetail() {
                     scenarioTitle={s?.title || "(deleted scenario)"}
                     scenarioType={s?.type || "warehouse_match"}
                     scenarioMeta={meta}
+                    // undefined = specs query still in flight (table must not
+                    // all-key derive). null = fetch done but this scenario had
+                    // no script row — keep stored status, do not invent fails.
+                    assertionSpec={
+                      assertionSpecsReady
+                        ? Object.prototype.hasOwnProperty.call(assertionSpecs, sid)
+                          ? assertionSpecs[sid]
+                          : null
+                        : undefined
+                    }
                     results={group}
                     defaultOpen={false}
                     onChanged={refetch}

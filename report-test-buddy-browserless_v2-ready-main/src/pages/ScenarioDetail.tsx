@@ -27,7 +27,7 @@ import {
   type ApplyScope,
 } from "@/lib/applyScope";
 import { compareTables, summarizeTableCompare } from "@/lib/tableCompare";
-import { attachTrendFields, trendStatusFromValues } from "@/lib/trend-payload";
+import { attachTrendFields, pickTrendView, trendStatusFromValues } from "@/lib/trend-payload";
 import { fetchCanonicalScript, persistCanonicalScript } from "@/lib/canonicalScript";
 import { matchCombination } from "../../supabase/functions/_shared/combination-identity";
 import { deriveExecutionOutcome, executionErrors, outcomeStatus } from "../../supabase/functions/_shared/execution-status";
@@ -71,7 +71,6 @@ import {
   fetchScriptVersion,
   listFilterKeyMap,
   listFilterMatrix,
-  listScenarioVersions,
   listScriptVersions,
   patchReportBinds,
   patchScenarioMeta,
@@ -243,17 +242,31 @@ export default function ScenarioDetail() {
       genPollAbort.current.reference?.abort();
     };
   }, []);
-  const captureActualRun = () => {
+  /** Resolve the Actual run that Expected (reference / SQL) should update.
+   * Prefer an in-flight main save; if that settled null (failed/aborted), fall
+   * back to the latest stored run — a prior complete(null) must not block Reference forever. */
+  const captureActualRun = async (): Promise<string | null> => {
     const active = actualSaveTarget.current;
-    if (active?.scenarioId === id) return active.savedRun;
-    if (rtb) {
-      return fetchLatestState(id || "", 1).then((res) => res.items?.[0]?.run_id || null);
+    if (active?.scenarioId === id) {
+      // Still running main → wait so Reference pairs with this Actual.
+      if (!active.isSettled?.() && running) {
+        toast.info("Waiting for Test script (Actual) to finish…");
+      }
+      const runId = await active.savedRun;
+      if (runId) return runId;
     }
-    return supabase.from("test_results").select("run_id").eq("scenario_id", id || "")
-      .order("created_at", { ascending: false }).limit(1).then(({ data, error }) => {
-        if (error) throw error;
-        return data?.[0]?.run_id || null;
-      });
+    if (rtb) {
+      const res = await fetchLatestState(id || "", 1);
+      return res.items?.[0]?.run_id || null;
+    }
+    const { data, error } = await supabase
+      .from("test_results")
+      .select("run_id")
+      .eq("scenario_id", id || "")
+      .order("created_at", { ascending: false })
+      .limit(1);
+    if (error) throw error;
+    return data?.[0]?.run_id || null;
   };
   const refRunResultRef = useRef<any>(null);
   const setRefRunResult = (value: any) => { refRunResultRef.current = value; setRefRunResultState(value); };
@@ -273,6 +286,7 @@ export default function ScenarioDetail() {
   const [comboScriptBlocks, setComboScriptBlocks] = useState<Record<string, any>>({});
   const [allCombosRunning, setAllCombosRunning] = useState(false);
   const [kpiTolerances, setKpiTolerances] = useState<Record<string, Tolerance>>({});
+  const [kpiCompareOp, setKpiCompareOp] = useState<CompareOp>("eq");
   const [savingTolerances, setSavingTolerances] = useState(false);
   const [updatingRunResult, setUpdatingRunResult] = useState(false);
   /** Overall status as shown in the Latest result table (grids/KPIs) — used by Sync. */
@@ -373,7 +387,9 @@ export default function ScenarioDetail() {
       setTplId(script.sql_template_id || reportDefaults.default_sql_template_id || "");
       setCredId((script as any).credential_profile_id || reportDefaults.credential_profile_id || "");
       setRefCredId((script as any).reference_credential_profile_id || reportDefaults.reference_credential_profile_id || "");
-      setKpiTolerances(normalizeTolerances(as.kpi_tolerances));
+      const tols = normalizeTolerances(as.kpi_tolerances);
+      setKpiTolerances(tols);
+      setKpiCompareOp(isValidOp(as.compare_op) ? as.compare_op : getGlobalOp(tols));
     } else if (scenario) {
       setCode("");
       setRefCode("");
@@ -383,26 +399,29 @@ export default function ScenarioDetail() {
     }
   }, [script, scenario]);
 
-  const saveKpiTolerances = async (next: Record<string, Tolerance>) => {
+  const saveKpiTolerances = async (next: Record<string, Tolerance>, compareOp?: CompareOp) => {
+    const op = compareOp ?? getGlobalOp(next) ?? kpiCompareOp;
     setKpiTolerances(next);
-    if (!script) {
-      toast.error("Save a test script first, then configure KPIs");
-      return false;
-    }
+    setKpiCompareOp(op);
     setSavingTolerances(true);
     try {
-      const as: any = script.assertion_spec || {};
+      const as: any = script?.assertion_spec || {};
       // Keep assertion_spec.kpis in sync so Add/Remove is the source of truth
       // (otherwise old kpis / last-run keys reappear in the tolerances list).
-      const updated = { ...as, kpi_tolerances: next, kpis: Object.keys(next) };
+      const kpiNames = Object.keys(next).filter((k) => k && !k.startsWith("__") && !isKpiNoiseKey(k));
+      const updated = { ...as, kpi_tolerances: next, kpis: kpiNames, compare_op: op };
       let data: any;
       if (rtb) {
         data = await putCanonicalScriptApi(id!, {
           assertion_spec: updated,
-          preferred_id: script.id,
+          preferred_id: script?.id,
         });
       } else {
-        const res = await supabase.from("scripts").update({ assertion_spec: updated }).eq("id", script.id).select().single();
+        const res = await persistCanonicalScript(
+          id!,
+          { assertion_spec: updated, playwright_code: script?.playwright_code || code || "" },
+          script?.id,
+        );
         if (res.error) {
           toast.error(res.error.message);
           return false;
@@ -412,8 +431,12 @@ export default function ScenarioDetail() {
       qc.setQueryData(["script", id], data);
       qc.invalidateQueries({ queryKey: ["scenario-tolerances", id] });
       qc.invalidateQueries({ queryKey: ["scenario-script-tolerance", id] });
+      qc.invalidateQueries({ queryKey: ["scenario-script", id] });
       setSpec(JSON.stringify((data as any)?.assertion_spec || updated, null, 2));
       return true;
+    } catch (e: any) {
+      toast.error(e instanceof ApiError ? e.code : (e?.message || "Failed to save KPIs"));
+      return false;
     } finally {
       setSavingTolerances(false);
     }
@@ -694,6 +717,7 @@ export default function ScenarioDetail() {
       await qc.invalidateQueries({ queryKey: ["script", id] });
       qc.invalidateQueries({ queryKey: ["scenario-tolerances"] });
       qc.invalidateQueries({ queryKey: ["scenario-script-tolerance"] });
+      qc.invalidateQueries({ queryKey: ["scenario-script"] });
     } catch (e: any) {
       toast.error(e instanceof ApiError ? e.code : (e?.message || "Failed to save script"));
     }
@@ -745,6 +769,9 @@ export default function ScenarioDetail() {
         else toast.success("Headless run finished");
         setDetailTab("result");
         saveTarget.complete(savedRunId);
+        if (!savedRunId) {
+          toast.error("Run finished but Actual result id was not returned — run Test script again before Reference");
+        }
         if (savedRunId) await invalidateLatestStatusViews(qc, id, (scenario as any)?.reports?.id);
         void runCode;
       } catch (e: any) {
@@ -756,6 +783,7 @@ export default function ScenarioDetail() {
         setRunError(mapped.runError);
         toast.error(mapped.toast);
       } finally {
+        // Settle only if still pending (success already completed with run id).
         saveTarget.complete(null);
         setRunning(null);
       }
@@ -1044,7 +1072,9 @@ export default function ScenarioDetail() {
   };
 
   const runRefMode = async (mode: "headed" | "headless") => {
-    const targetRun = Promise.resolve(captureActualRun());
+    // Capture before starting Reference so we pair with the in-flight Actual when
+    // Test script is still running (Reference waits; it cannot attach Expected without a run id).
+    const targetRun = captureActualRun();
     void targetRun.catch(() => {});
     if (rtb) {
       runPollAbort.current?.abort();
@@ -1145,7 +1175,7 @@ export default function ScenarioDetail() {
   };
 
   const runSql = async () => {
-    const targetRun = Promise.resolve(captureActualRun());
+    const targetRun = captureActualRun();
     void targetRun.catch(() => {});
     setSqlRunning(true); setSqlResult(null);
     try {
@@ -1247,7 +1277,7 @@ export default function ScenarioDetail() {
       toast.error(msg);
       return;
     }
-    const targetRun = Promise.resolve(captureActualRun());
+    const targetRun = captureActualRun();
     void targetRun.catch(() => {});
     setComboRunning(combo.id);
     try {
@@ -1696,7 +1726,7 @@ export default function ScenarioDetail() {
       toast.info("No previous run tolerances to reset to");
       return;
     }
-    saveKpiTolerances(lastRunTolerances);
+    saveKpiTolerances(lastRunTolerances, getGlobalOp(lastRunTolerances));
     toast.success("Tolerances reset to last run");
   };
 
@@ -1749,6 +1779,7 @@ export default function ScenarioDetail() {
       qc.invalidateQueries({ queryKey: ["run", latest.run_id] });
       // Run detail KPI table is keyed separately from the run header.
       qc.invalidateQueries({ queryKey: ["results", latest.run_id] });
+      qc.invalidateQueries({ queryKey: ["scenario-script"] });
       qc.invalidateQueries({ queryKey: ["run-assertion-specs"] });
     } catch (e: any) {
       toast.error(e instanceof ApiError ? e.code : (e?.message || "Failed to update"));
@@ -1796,6 +1827,7 @@ export default function ScenarioDetail() {
               kpiKeys={kpiKeys}
               tolerances={kpiTolerances}
               onChange={saveKpiTolerances}
+              globalOp={kpiCompareOp}
               saving={savingTolerances}
               showOperator={isReferenceMatch}
               onReset={resetTolerancesToLastRun}
@@ -1878,12 +1910,11 @@ export default function ScenarioDetail() {
                 size="sm"
                 onClick={async () => {
                   const cleaned = Array.from(new Set(kpiDraft.map((s) => s.trim()).filter(Boolean)));
-                  const globalOp = getGlobalOp(kpiTolerances);
                   const next: Record<string, Tolerance> = {};
                   for (const k of cleaned) {
-                    next[k] = kpiTolerances[k] ?? { value: 0, unit: "pct", op: globalOp };
+                    next[k] = kpiTolerances[k] ?? { value: 0, unit: "pct", op: kpiCompareOp };
                   }
-                  const ok = await saveKpiTolerances(next);
+                  const ok = await saveKpiTolerances(next, kpiCompareOp);
                   if (ok) {
                     setKpiEditorOpen(false);
                     toast.success("KPIs updated");
@@ -2613,15 +2644,10 @@ function RuntimeBlock({
       <CardContent className="space-y-3">
         <div className="flex gap-2 flex-wrap items-center">
           <Button disabled={!!running || actionsDisabled} title={actionsDisabled ? actionsTitle : undefined} onClick={() => onRun("headless")}><Play className="h-3 w-3 mr-1" />{running === "headless" ? "Running…" : "Run headless"}</Button>
-          <Button variant="secondary" disabled={!!running || actionsDisabled} title={actionsDisabled ? actionsTitle : undefined} onClick={() => onRun("headed")}>
-            <Play className="h-3 w-3 mr-1" />{running === "headed" ? "Running headed…" : "Run headed"}
-          </Button>
           {extra}
         </div>
         <p className="text-xs text-muted-foreground">
-          Headless uses Browserless (screenshots only). Headed opens a real Chrome/Edge window on this
-          machine so you can watch the script — no Browserless debugger and no ChromeDriver.
-          If local Chrome cannot launch, it falls back to headless.
+          Headless uses Browserless (screenshots only).
         </p>
         {footer}
         {runError && (
@@ -3112,44 +3138,84 @@ function sliceToTrendPayload(map: any, grainHint?: string): TrendPayload | null 
     ? map.periods.map((p: any) => String(p))
     : periodsFromTableData(td);
   const missing = Array.isArray(map.missing) ? map.missing.map((p: any) => String(p)) : [];
-  const consecutive = typeof map.consecutive === "boolean" ? map.consecutive : null;
   const scoreKey = grainHint ? `Trend check ${grainHint}` : "Trend check";
-  const score = map[scoreKey] == null && map["Trend check"] == null
-    ? null
-    : Number(map[scoreKey] ?? map["Trend check"]);
+  const named = map[scoreKey];
+  const overall = map["Trend check"];
+  const bare = grainHint && map[grainHint] != null && typeof map[grainHint] !== "object"
+    ? Number(map[grainHint])
+    : null;
+  const rawScore = named != null && typeof named !== "object"
+    ? Number(named)
+    : bare != null && Number.isFinite(bare)
+    ? bare
+    : overall != null && typeof overall !== "object" && !grainHint
+    ? Number(overall)
+    : null;
+  const score = rawScore != null && Number.isFinite(rawScore) ? rawScore : null;
+  const consecutive = typeof map.consecutive === "boolean"
+    ? map.consecutive
+    : score === 1
+    ? true
+    : score === 0
+    ? false
+    : null;
   const time_grain = grainLabel(map.time_grain) || grainHint || null;
   const trend_error = map.trend_error ? String(map.trend_error) : null;
   if (!periods.length && consecutive == null && score == null && !trend_error) return null;
   return { periods, missing, consecutive, time_grain, trend_error, score };
 }
 
+/** Latest result trend panel — prefer shared pickTrendView (bare Weekly/Monthly/Quarterly scores). */
 function pickTrendPayload(...sources: any[]): TrendPayload | null {
+  const view = pickTrendView(...sources);
+  if (view?.grains?.length) {
+    return {
+      periods: view.grains.flatMap((g) => g.periods),
+      missing: view.grains.flatMap((g) => g.missing),
+      consecutive: view.consecutive,
+      time_grain: view.grains.map((g) => g.name).join("+"),
+      trend_error: view.trend_error,
+      score: view.score,
+      grains: view.grains.map((g) => ({
+        periods: g.periods,
+        missing: g.missing,
+        consecutive: g.consecutive,
+        time_grain: g.name,
+        trend_error: g.trend_error,
+        score: g.score,
+      })),
+    };
+  }
+  // Legacy single-map / period-only extracts without grain scores.
   let best: TrendPayload | null = null;
   for (const src of sources) {
     if (!src || typeof src !== "object") continue;
     const maps = [src, src.values, src.extracted, src.result].filter((x) => x && typeof x === "object");
     for (const map of maps) {
-      const grainMap = map.grains && typeof map.grains === "object" && !Array.isArray(map.grains)
-        ? map.grains
-        : null;
       const grainList: TrendPayload[] = [];
-      if (grainMap) {
-        for (const name of ["Weekly", "Monthly", "Quarterly"]) {
-          const one = sliceToTrendPayload(grainMap[name], name);
-          if (one) grainList.push({ ...one, time_grain: name });
-        }
+      for (const name of ["Weekly", "Monthly", "Quarterly"] as const) {
+        const one = sliceToTrendPayload(map, name);
+        if (one) grainList.push({ ...one, time_grain: name });
       }
-      const cand = sliceToTrendPayload(map);
       if (grainList.length) {
+        const consecutive = grainList.every((g) => g.consecutive === true || g.score === 1)
+          ? true
+          : grainList.some((g) => g.consecutive === false || g.score === 0)
+          ? false
+          : null;
         const merged: TrendPayload = {
-          ...(cand || { periods: [], missing: [], consecutive: null, time_grain: "Weekly+Monthly+Quarterly", trend_error: null, score: null }),
+          periods: grainList.flatMap((g) => g.periods),
+          missing: grainList.flatMap((g) => g.missing),
+          consecutive,
+          time_grain: "Weekly+Monthly+Quarterly",
+          trend_error: map.trend_error ? String(map.trend_error) : null,
+          score: consecutive === true ? 1 : consecutive === false ? 0 : null,
           grains: grainList,
-          consecutive: grainList.every((g) => g.consecutive === true),
-          score: grainList.every((g) => g.consecutive === true) ? 1 : 0,
         };
         if (!best || (merged.grains?.length || 0) > (best.grains?.length || 0)) best = merged;
         continue;
       }
+      const cand = sliceToTrendPayload(map);
       if (!cand) continue;
       if (!best || cand.periods.length > best.periods.length) best = cand;
     }
@@ -3236,6 +3302,20 @@ function TrendCheckPanel({
   );
 }
 
+/** Trend meta / scores must survive Add/Remove-KPI filtering or Latest stays pending. */
+function preserveTrendFields(values: Record<string, any>, out: Record<string, any>): Record<string, any> {
+  for (const [k, v] of Object.entries(values || {})) {
+    if (out[k] !== undefined) continue;
+    if (
+      /^Trend check/i.test(k) ||
+      /^(grains|periods|missing|unparsed_periods|consecutive|trend_error|time_grain)$/i.test(k)
+    ) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
 function aliasConfiguredKpis(values: Record<string, any>, tolerances?: Record<string, Tolerance>): Record<string, any> {
   const configured = Object.keys(tolerances || {}).filter((k) => !isKpiNoiseKey(k));
   if (configured.length) {
@@ -3244,7 +3324,7 @@ function aliasConfiguredKpis(values: Record<string, any>, tolerances?: Record<st
       const resolved = resolveKpiValue(name, values || {}, values || {});
       if (resolved !== undefined) selected[name] = resolved;
     }
-    return selected;
+    return preserveTrendFields(values || {}, selected);
   }
   return Object.fromEntries(
     Object.entries(values || {}).filter(([key]) => !isKpiNoiseKey(key)),
@@ -3264,7 +3344,7 @@ function configuredStoredValues(values: Record<string, any>, tolerances?: Record
     if (resolved !== undefined) out[name] = resolved;
     else out[name] = null;
   }
-  return out;
+  return preserveTrendFields(values || {}, out);
 }
 
 /** KPI_LABELS from a generated Playwright script (source of truth for what was scraped). */
@@ -4016,16 +4096,18 @@ function evalPass(actual: any, expected: any, tol: Tolerance): boolean | null {
 }
 
 function TolerancesEditor({
-  kpiKeys, tolerances, onChange, saving, showOperator, onReset, canReset, onAddRemove,
+  kpiKeys, tolerances, onChange, saving, showOperator, onReset, canReset, onAddRemove, globalOp: globalOpProp,
 }: {
   kpiKeys: string[];
   tolerances: Record<string, Tolerance>;
-  onChange: (next: Record<string, Tolerance>) => void;
+  onChange: (next: Record<string, Tolerance>, compareOp?: CompareOp) => void;
   saving?: boolean;
   showOperator?: boolean;
   onReset?: () => void;
   canReset?: boolean;
   onAddRemove?: () => void;
+  /** Scenario-level condition; required so the select works even when no KPIs exist yet. */
+  globalOp?: CompareOp;
 }) {
   if (!kpiKeys.length && !onAddRemove) return null;
 
@@ -4046,15 +4128,18 @@ function TolerancesEditor({
 
   const setGlobalOp = (op: CompareOp) => {
     const next: Record<string, Tolerance> = { ...tolerances };
-    const keys = new Set<string>([...kpiKeys, ...Object.keys(tolerances || {})]);
+    const keys = new Set<string>(
+      [...kpiKeys, ...Object.keys(tolerances || {})].filter((k) => k && !k.startsWith("__")),
+    );
     keys.forEach((k) => {
       const cur = tolerances[k] ?? { value: 0, unit: "pct" as const };
       next[k] = { value: cur.value ?? 0, unit: cur.unit ?? "pct", op };
     });
-    onChange(next);
+    // Always pass op so condition persists even with zero KPIs configured.
+    onChange(next, op);
   };
 
-  const globalOp = getGlobalOp(tolerances);
+  const globalOp = globalOpProp ?? getGlobalOp(tolerances);
 
   return (
     <div className="border border-border rounded p-2 bg-secondary/20 text-xs">
@@ -4621,54 +4706,12 @@ function ScenarioMeta({ s, rtb = false }: { s: any; rtb?: boolean }) {
             <SelectContent>{["low","medium","high","critical"].map((c) => <SelectItem key={c} value={c}>{c}</SelectItem>)}</SelectContent>
           </Select>
         </div>
-        <Button variant="outline" size="sm" className="w-full" onClick={() => update({ deferred: !s.deferred })}>
-          {s.deferred ? "Restore" : "Defer"}
-        </Button>
         <Button variant="outline" size="sm" className="w-full" onClick={dup} disabled={duping} title="Duplicate this test case including its saved script, filter combinations, KPI settings, and SQL binding. FE ↔ BE mappings stay on this screen.">
           {duping ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <Copy className="h-3 w-3 mr-1" />}
           Duplicate
         </Button>
-        <ScenarioHistory scenarioId={s.id} rtb={rtb} onRestore={(v) => update({ title: v.title, description: v.description, criticality: v.criticality, type: v.type, status: v.status, deferred: v.deferred })} />
       </div>
     </div>
-  );
-}
-
-function ScenarioHistory({ scenarioId, onRestore, rtb = false }: { scenarioId: string; onRestore: (v: any) => void; rtb?: boolean }) {
-  const [open, setOpen] = useState(false);
-  const { data: versions } = useQuery({
-    queryKey: ["scenario-versions", scenarioId, open, rtb],
-    queryFn: async () => {
-      if (rtb) return (await listScenarioVersions(scenarioId)).items;
-      return (await supabase.from("scenario_versions").select("*").eq("scenario_id", scenarioId).order("version", { ascending: false })).data ?? [];
-    },
-    enabled: open,
-  });
-  return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger asChild>
-        <Button variant="outline" size="sm" className="w-full"><History className="h-3 w-3 mr-1" /> History</Button>
-      </DialogTrigger>
-      <DialogContent className="max-w-2xl">
-        <DialogHeader><DialogTitle>Scenario version history</DialogTitle></DialogHeader>
-        <ScrollArea className="max-h-[60vh]">
-          <div className="space-y-2">
-            {(versions || []).map((v: any) => (
-              <div key={v.id} className="border border-border rounded p-3 text-xs space-y-1">
-                <div className="flex items-center justify-between">
-                  <div className="font-semibold">v{v.version} <span className="text-muted-foreground font-normal">· {new Date(v.created_at).toLocaleString()}</span></div>
-                  <Button size="sm" variant="ghost" onClick={() => { onRestore(v); setOpen(false); toast.success(`Restored v${v.version}`); }}>Restore</Button>
-                </div>
-                <div className="font-medium">{v.title}</div>
-                {v.description && <div className="text-muted-foreground line-clamp-2">{v.description}</div>}
-                <div className="text-[10px] text-muted-foreground">criticality: {v.criticality} · status: {v.status} · deferred: {String(v.deferred)}</div>
-              </div>
-            ))}
-            {!versions?.length && <div className="text-xs text-muted-foreground p-4 text-center">No history yet.</div>}
-          </div>
-        </ScrollArea>
-      </DialogContent>
-    </Dialog>
   );
 }
 
@@ -4848,6 +4891,8 @@ function FilterCombinations({ scenarioId, reportId, rtb = false }: { scenarioId:
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  /** Stable id for save — Select portals can briefly close the dialog and clear state. */
+  const editingIdRef = useRef<string | null>(null);
   const [label, setLabel] = useState("");
   const [pairs, setPairs] = useState<FilterPair[]>([{ label: "", value: "" }]);
   const [mapOpen, setMapOpen] = useState(false);
@@ -4918,6 +4963,7 @@ function FilterCombinations({ scenarioId, reportId, rtb = false }: { scenarioId:
   };
 
   const reset = () => {
+    editingIdRef.current = null;
     setEditingId(null);
     setLabel("");
     setPairs([{ label: "", value: "" }]);
@@ -4929,6 +4975,7 @@ function FilterCombinations({ scenarioId, reportId, rtb = false }: { scenarioId:
   };
 
   const openEdit = (c: FilterCombo) => {
+    editingIdRef.current = c.id;
     setEditingId(c.id);
     setLabel(c.label ?? "");
     const entries = Object.entries(c.filters || {});
@@ -4942,6 +4989,8 @@ function FilterCombinations({ scenarioId, reportId, rtb = false }: { scenarioId:
   const rmPair = (i: number) => setPairs((p) => p.filter((_, idx) => idx !== i));
 
   const saveCombo = async () => {
+    // Prefer ref so a Select-triggered dialog flicker cannot turn Update into Create.
+    const comboId = editingIdRef.current ?? editingId;
     const filters: Record<string, string> = {};
     for (const p of pairs) {
       const k = p.label.trim();
@@ -4954,20 +5003,20 @@ function FilterCombinations({ scenarioId, reportId, rtb = false }: { scenarioId:
       return;
     }
     const canon = canonFilters(filters);
-    const dupe = (combos ?? []).find((c) => c.id !== editingId && canonFilters(c.filters || {}) === canon);
+    const dupe = (combos ?? []).find((c) => c.id !== comboId && canonFilters(c.filters || {}) === canon);
     if (dupe) {
       toast.error("This exact filter combination already exists");
       return;
     }
     try {
-      if (editingId) {
+      if (comboId) {
         if (rtb) {
-          await updateFilterCombo(scenarioId, editingId, { label: label.trim() || null, filters });
+          await updateFilterCombo(scenarioId, comboId, { label: label.trim() || null, filters });
         } else {
           const { error } = await supabase
             .from("scenario_filter_matrix")
             .update({ label: label.trim() || null, filters })
-            .eq("id", editingId);
+            .eq("id", comboId);
           if (error) return toast.error(error.message);
         }
         toast.success("Filter combination updated");
@@ -4988,6 +5037,13 @@ function FilterCombinations({ scenarioId, reportId, rtb = false }: { scenarioId:
       qc.invalidateQueries({ queryKey: ["scenario-filter-matrix", scenarioId] });
     } catch (e: any) {
       toast.error(e instanceof ApiError ? e.code : (e?.message || "Save failed"));
+    }
+  };
+
+  const preventCloseForPortaledSelect = (e: Event) => {
+    const t = e.target as HTMLElement | null;
+    if (t?.closest?.("[data-radix-select-content], [data-radix-popper-content-wrapper]")) {
+      e.preventDefault();
     }
   };
 
@@ -5015,7 +5071,7 @@ function FilterCombinations({ scenarioId, reportId, rtb = false }: { scenarioId:
           <div>
             <CardTitle className="text-sm">Filter combinations</CardTitle>
             <div className="text-xs text-muted-foreground">
-              Shared across all scenarios in this screen. The Playwright script runs once per combination. You can also re-run one combination from Latest result.
+              The Playwright script runs once per combination. Use Apply to copy a combination to other cases on this screen. You can also re-run one combination from Latest result.
             </div>
           </div>
           <Button size="sm" variant="outline" onClick={() => setMapOpen(true)}>
@@ -5129,9 +5185,13 @@ function FilterCombinations({ scenarioId, reportId, rtb = false }: { scenarioId:
             if (!o) reset();
           }}
         >
-          <DialogContent>
+          <DialogContent
+            onPointerDownOutside={preventCloseForPortaledSelect}
+            onInteractOutside={preventCloseForPortaledSelect}
+            onFocusOutside={preventCloseForPortaledSelect}
+          >
             <DialogHeader>
-              <DialogTitle>{editingId ? "Edit filter combination" : "New filter combination"}</DialogTitle>
+              <DialogTitle>{(editingIdRef.current ?? editingId) ? "Edit filter combination" : "New filter combination"}</DialogTitle>
             </DialogHeader>
             <div className="space-y-3">
               <Input
@@ -5197,8 +5257,8 @@ function FilterCombinations({ scenarioId, reportId, rtb = false }: { scenarioId:
                   <Button size="sm" variant="ghost" onClick={() => { setDialogOpen(false); reset(); }}>
                     Cancel
                   </Button>
-                  <Button size="sm" onClick={saveCombo}>
-                    <Check className="h-3 w-3 mr-1" /> {editingId ? "Update" : "Save"}
+                  <Button size="sm" type="button" onClick={() => void saveCombo()}>
+                    <Check className="h-3 w-3 mr-1" /> {(editingIdRef.current ?? editingId) ? "Update" : "Save"}
                   </Button>
                 </div>
               </div>

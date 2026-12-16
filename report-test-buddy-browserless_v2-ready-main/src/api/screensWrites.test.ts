@@ -21,5 +21,9 @@ describe("screens write API surface (rtb)", () => {
     expect(typeof screensApi.duplicateScreenApi).toBe("function");
     expect(typeof screensApi.previewDeleteScreen).toBe("function");
     expect(typeof screensApi.createScheduleApi).toBe("function");
+    expect(typeof screensApi.createWorkstreamScheduleApi).toBe("function");
+    expect(typeof screensApi.fetchWorkstreamSchedules).toBe("function");
+    expect(typeof screensApi.patchWorkstreamScheduleApi).toBe("function");
+    expect(typeof screensApi.deleteWorkstreamScheduleApi).toBe("function");
   });
 });

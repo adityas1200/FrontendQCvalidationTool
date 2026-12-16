@@ -4,27 +4,64 @@ import { pickTrendView } from "./trend-payload";
 
 /** Shared unwrap + noise filter for stored test_results actual/expected. */
 
-export const KPI_VALUE_NOISE = new Set([
-  "comboid", "combinationid", "requestedfilters", "executionstatus", "filterverification", "createdat", "runid", "resultid", "error", "message", "filter", "filters", "filters_applied", "source", "where_clause",
+// Raw key spellings (underscored / camelCase / already-normalized). Entries are
+// normalized via normKpiKey before membership checks so "where_clause" and
+// "whereclause" both match — mixed forms here previously let warehouse
+// `where_clause` leak as a phantom KPI and flip Run Detail headers to fail
+// while scenario cards (with assertion_spec) still showed pass.
+const KPI_VALUE_NOISE_KEYS = [
+  "comboid", "combinationid", "combo_id", "combination_id",
+  "requestedfilters", "requested_filters", "executionstatus", "execution_status",
+  "filterverification", "filter_verification", "createdat", "created_at",
+  "runid", "run_id", "resultid", "result_id",
+  "error", "message", "filter", "filters", "filters_applied", "source",
+  "where_clause", "whereclause",
   "sql", "row", "metric", "value", "values", "ok", "note", "screenshot",
-  "tabledata", "showdata", "showdatadebug", "showdataerror", "showdataopen",
-  "extractvia", "firstcol0", "selectedgrain", "timegrainclick", "grainretries",
-  "headers", "periods", "missing", "unparsedperiods", "consecutive", "trenderror",
-  "timegrain", "grains", "navigation", "tabledatarejected",
+  "tabledata", "tableData", "showdata", "show_data", "showdatadebug", "show_data_debug",
+  "showdataerror", "show_data_error", "showdataopen", "show_data_open",
+  "extractvia", "extract_via", "firstcol0", "first_col0", "selectedgrain", "selected_grain",
+  "timegrainclick", "time_grain_click", "grainretries", "grain_retries",
+  "headers", "periods", "missing", "unparsedperiods", "unparsed_periods",
+  "consecutive", "trenderror", "trend_error",
+  "logs", "script", "missing_periods", "missingperiods",
+  "timegrain", "time_grain", "grains", "navigation", "tabledatarejected", "tabledata_rejected",
   // Keep this aligned with KPI_META_KEYS / isKpiNoiseKey in extractKpisFromRun.ts.
   // When the two drift, the Runs page renders bookkeeping fields (time_bucket,
   // results_by_id, area, region, ...) as phantom KPI rows that sit at "pending"
   // and drag the overall result to pending/fail, while the Latest result tab —
   // which filters them — shows pass.
-  "timebucket", "area", "region", "territory", "charttitle", "mstrerrordismissed",
-  "dossierready", "timegrainretry", "via", "role", "nth", "selector", "locator",
-  "snapshot", "clicked", "opened", "option", "clickedtext", "jobid",
-  "provider", "screenshotb64", "liveurl", "requestedmode", "fallbackreason",
-  "resultsbyid", "diagnostics", "onscreenselection", "kpidisplay",
-]);
+  "timebucket", "time_bucket", "area", "region", "territory", "charttitle", "chart_title",
+  "mstrerrordismissed", "mstr_error_dismissed",
+  "dossierready", "dossier_ready", "timegrainretry", "time_grain_retry",
+  "via", "role", "nth", "selector", "locator",
+  "snapshot", "clicked", "opened", "option", "clickedtext", "clickedText", "jobid", "job_id",
+  "provider", "screenshotb64", "screenshot_b64", "liveurl", "live_url",
+  "requestedmode", "requested_mode", "fallbackreason", "fallback_reason",
+  "resultsbyid", "results_by_id", "diagnostics", "onscreenselection", "on_screen_selection",
+  "kpidisplay", "kpi_display",
+  // Reference-script timing / metric-picker diagnostics — not grid KPIs. When these
+  // land expected-only they kept Geography / crosstab results pending or failed
+  // while the matched "Geography Details" table already passed.
+  "subtab", "metrics_check", "metricscheck", "load_after_filters", "loadafterfilters",
+];
+
+export const KPI_VALUE_NOISE = new Set(
+  KPI_VALUE_NOISE_KEYS.map((k) => k.toLowerCase().replace(/[^a-z0-9]/g, "")),
+);
 
 export function normKpiKey(k: string) {
   return String(k || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+/** Filter-matrix / combo labels mistaken for KPI names (e.g. "Total | Total | All | Latest Week"). */
+export function looksLikeFilterLabelKpi(k: string) {
+  const raw = String(k || "").trim();
+  if (!raw) return false;
+  if ((raw.match(/ \| /g) || []).length >= 2) return true;
+  if (/ \/ /.test(raw)) return true;
+  // Multi-segment filter paths from trend scripts (": Total : Prostate : …").
+  if ((raw.match(/:\s*/g) || []).length >= 3) return true;
+  return /:\s/.test(raw) && /(area|region|territory|time\s*bucket|filter)/i.test(raw);
 }
 
 export function isKpiValueNoise(k: string) {
@@ -32,6 +69,7 @@ export function isKpiValueNoise(k: string) {
   if (!raw || raw.startsWith("__")) return true;
   const normalized = normKpiKey(raw);
   if (KPI_VALUE_NOISE.has(normalized)) return true;
+  if (looksLikeFilterLabelKpi(raw)) return true;
   // Playwright extractors often append readiness/debug metadata to the KPI
   // name itself (for example "Row Count - ..._grid_ready"). It is runtime
   // bookkeeping, never a second KPI.
@@ -53,9 +91,16 @@ function flattenNestedResultMaps(map: Record<string, any>): Record<string, any> 
   return out;
 }
 
+function isPlainObjectNest(v: unknown): boolean {
+  return !!v && typeof v === "object" && !Array.isArray(v) && !isStoredTableValue(v);
+}
+
 function isNestedComboOrResultMapKey(k: string, v: unknown): boolean {
   if (normKpiKey(k) === "resultsbyid") return true;
-  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  if (looksLikeFilterLabelKpi(k) && isPlainObjectNest(v)) return true;
+  if (!isPlainObjectNest(v)) return false;
+  // Reference extracts with no filter combo often land under the literal key "null".
+  if (k === "null" || k === "undefined") return true;
   // Combo labels from filter matrix (e.g. "Area: AA - East Region: Total …").
   if (/:\s/.test(k) && /(area|region|territory|time\s*bucket|filter)/i.test(k)) return true;
   return false;
@@ -80,6 +125,15 @@ export function unwrapStoredValues(side: any): Record<string, any> {
         Object.assign(merged, flattenNestedResultMaps({ _: block as Record<string, any> }));
       }
       raw = merged;
+    } else if (nonNoiseKeys.length) {
+      // Python extract_kpis_from_block: when every remaining value is a nested
+      // object (phantom combo id / "null"), peel one level to KPI leaves.
+      const objectNests = Object.entries(raw).filter(
+        ([k, v]) => !isKpiValueNoise(k) && isPlainObjectNest(v),
+      );
+      if (objectNests.length === nonNoiseKeys.length) {
+        raw = flattenNestedResultMaps(Object.fromEntries(objectNests));
+      }
     }
   }
 
@@ -93,10 +147,20 @@ export function unwrapStoredValues(side: any): Record<string, any> {
     }
   }
 
+  const TREND_KEEP = new Set([
+    "grains", "periods", "missing", "unparsed_periods", "unparsedperiods",
+    "consecutive", "trend_error", "trenderror", "time_grain", "timegrain",
+  ]);
   const out: Record<string, any> = {};
   for (const [k, v] of Object.entries(raw)) {
-    if (isKpiValueNoise(k)) continue;
+    const keepTrend = TREND_KEEP.has(normKpiKey(k)) || /^trendcheck/i.test(normKpiKey(k));
+    // Trend evidence stays on the values map for Latest result panels even though
+    // it is noise for KPI *name* lists.
+    if (isKpiValueNoise(k) && !keepTrend) continue;
     if (isNestedComboOrResultMapKey(k, v)) continue;
+    // Scalars / arrays / tables only — plain diagnostic objects (subtab, timings,
+    // metrics_check, …) must not become phantom KPI rows. Grains maps are kept.
+    if (isPlainObjectNest(v) && !keepTrend) continue;
     out[k] = v;
   }
   return out;
@@ -401,6 +465,11 @@ export function evalStoredKpiValue(
   return String(actual) === String(expected);
 }
 
+function isCountAliasKey(k: string) {
+  const n = normKpiKey(k);
+  return n === "count" || n === "recordcount" || /^rowcount/.test(n);
+}
+
 export function storedResultKpiNames(actual: any, expected: any, spec: any): string[] {
   const actualMap = unwrapStoredValues(actual);
   const expectedMap = unwrapStoredValues(expected);
@@ -415,20 +484,18 @@ export function storedResultKpiNames(actual: any, expected: any, spec: any): str
     ? currentToleranceKpis
     : configuredKpiNames(spec);
   const available = [...Object.keys(actualMap), ...Object.keys(expectedMap)].filter((k) => !isKpiValueNoise(k));
-  const configuredHasStoredValue = configured.some((k) =>
-    lookupStoredKpiValue(actualMap, k) !== undefined || lookupStoredKpiValue(expectedMap, k) !== undefined
-  );
   if (configured.length) return configured;
+  // Reference scripts often emit the same number under several labels
+  // (Count / Record Count / record_count / "Row Count" / subtab title).
+  // Without a configured list, keep one count row — not every alias.
   const fallback = Array.from(new Set(available)).filter((k) => !isKpiValueNoise(k));
-  const hasLegacyCountPair =
-    lookupStoredKpiValue(actualMap, "Count") !== undefined &&
-    lookupStoredKpiValue(expectedMap, "Count") !== undefined &&
-    fallback.some((k) => normKpiKey(k) === "count" || /^rowcount/.test(normKpiKey(k)));
-  if (!hasLegacyCountPair) return fallback;
-  return ["Count", ...fallback.filter((k) => {
-    const n = normKpiKey(k);
-    return n !== "count" && !/^rowcount/.test(n);
-  })];
+  const countAliases = fallback.filter(isCountAliasKey);
+  if (countAliases.length <= 1) return fallback;
+  const preferred =
+    countAliases.find((k) => /^rowcount$/i.test(normKpiKey(k))) ||
+    countAliases.find((k) => normKpiKey(k) === "count") ||
+    countAliases[0];
+  return [preferred, ...fallback.filter((k) => !isCountAliasKey(k))];
 }
 
 export function overallFromStoredKpiRows(rows: Array<{ pass: boolean | null | undefined }>): StoredResultStatus {

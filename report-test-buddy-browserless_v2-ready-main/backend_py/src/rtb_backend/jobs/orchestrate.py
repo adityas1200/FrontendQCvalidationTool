@@ -401,7 +401,10 @@ def enqueue_orchestrate(
 
     child_job_ids: list[UUID] = []
     if st == "workstream":
-        # Decision 4 / O1: per-report children (not per-scenario) under parent run
+        # Decision 4 / O1: per-report children (not per-scenario) under parent run.
+        # Expand is DB-only — do not reserve Browserless slots here. Slot budget is
+        # for orchestrate_scenario / playwright under each child report run; holding
+        # slots during expand starved brand suites when BROWSERLESS_CONCURRENT is low.
         for rid in report_ids:
             jid = enqueue_job(
                 db,
@@ -412,7 +415,7 @@ def enqueue_orchestrate(
                     "concurrency": 1,
                     "trigger_source": trig,
                     "schedule_id": sched,
-                    "browserless_slots": slots,
+                    "browserless_slots": 0,
                     "comparator": comparator,
                 },
                 created_by=created_by,

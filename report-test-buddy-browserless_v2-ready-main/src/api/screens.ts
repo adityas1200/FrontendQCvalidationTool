@@ -75,6 +75,12 @@ export function fetchScreenSchedules(reportId: string) {
   );
 }
 
+export function fetchWorkstreamSchedules(workstreamId: string) {
+  return apiFetch<{ items: any[]; admin_only: boolean }>(
+    `/api/v1/workstreams/${workstreamId}/schedules`,
+  );
+}
+
 export function fetchScreenVersions(
   reportId: string,
   params: { kind: "scenario" | "script"; limit?: number; offset?: number },
@@ -247,6 +253,27 @@ export function patchScheduleApi(reportId: string, scheduleId: string, body: Rec
 
 export function deleteScheduleApi(reportId: string, scheduleId: string) {
   return apiFetch<void>(`/api/v1/screens/${reportId}/schedules/${scheduleId}`, {
+    method: "DELETE",
+  });
+}
+
+export function createWorkstreamScheduleApi(workstreamId: string, body: Record<string, unknown>) {
+  return apiFetch(`/api/v1/workstreams/${workstreamId}/schedules`, { method: "POST", json: body });
+}
+
+export function patchWorkstreamScheduleApi(
+  workstreamId: string,
+  scheduleId: string,
+  body: Record<string, unknown>,
+) {
+  return apiFetch(`/api/v1/workstreams/${workstreamId}/schedules/${scheduleId}`, {
+    method: "PATCH",
+    json: body,
+  });
+}
+
+export function deleteWorkstreamScheduleApi(workstreamId: string, scheduleId: string) {
+  return apiFetch<void>(`/api/v1/workstreams/${workstreamId}/schedules/${scheduleId}`, {
     method: "DELETE",
   });
 }

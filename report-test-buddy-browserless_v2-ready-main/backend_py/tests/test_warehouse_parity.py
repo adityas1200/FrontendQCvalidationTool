@@ -140,6 +140,50 @@ def test_actual_projection_matches_deno_configured_and_empty_label_paths():
     }
 
 
+def test_actual_projection_keeps_trend_grains_and_periods():
+    """Latest result needs grains/periods; configured labels alone leave bare scores."""
+    scraped = {
+        "Weekly": 1,
+        "Monthly": 1,
+        "Quarterly": 1,
+        "Trend check Weekly": 1,
+        "Trend check Monthly": 1,
+        "Trend check Quarterly": 1,
+        "Trend check": 1,
+        "consecutive": True,
+        "periods": ["1/6/2026", "1/13/2026"],
+        "grains": {
+            "Weekly": {
+                "time_grain": "Weekly",
+                "periods": ["1/6/2026", "1/13/2026"],
+                "consecutive": True,
+            },
+            "Monthly": {
+                "time_grain": "Monthly",
+                "periods": ["Jan 2026", "Feb 2026"],
+                "consecutive": True,
+            },
+            "Quarterly": {
+                "time_grain": "Quarterly",
+                "periods": ["Q4 2025", "Q1 2026"],
+                "consecutive": True,
+            },
+        },
+    }
+    out = project_actual_for_comparison(
+        comparison_labels=["Weekly", "Monthly", "Quarterly"],
+        scraped=scraped,
+        aliases={},
+    )
+    assert out["Weekly"] == 1
+    assert out["Monthly"] == 1
+    assert out["Quarterly"] == 1
+    assert out["consecutive"] is True
+    assert out["periods"] == ["1/6/2026", "1/13/2026"]
+    assert out["grains"]["Weekly"]["periods"] == ["1/6/2026", "1/13/2026"]
+    assert out["Trend check Weekly"] == 1
+
+
 def test_expected_values_only_contains_configured_kpi_not_sql_metadata():
     out = _map(
         ["Total HCP Calls"],

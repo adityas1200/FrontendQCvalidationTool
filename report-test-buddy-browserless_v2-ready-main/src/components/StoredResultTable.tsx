@@ -57,6 +57,23 @@ export function StoredResultTable({
 }) {
   const isTrend = String(scenarioType || "").toLowerCase() === "trend";
   const isRef = String(scenarioType || "").toLowerCase() === "reference_match";
+  // `undefined` = assertion-specs still loading; `null` = fetch finished but no
+  // script/spec for this scenario. Deriving with no spec compares every
+  // extracted alias (subtab titles, Count/Row Count twins) and false-fails
+  // until reload when the React Query cache already has configured KPIs.
+  if (spec === undefined || spec === null) {
+    const gatedStatus: StoredResultStatus =
+      status === "pass" || status === "fail" || status === "pending" ? status : "pending";
+    return (
+      <div className="flex items-center gap-2 text-xs">
+        <span className="text-muted-foreground">Overall Status:</span>
+        {badge(gatedStatus)}
+        {spec === undefined && (
+          <span className="text-muted-foreground">Loading KPI configuration…</span>
+        )}
+      </div>
+    );
+  }
   const effectiveSpec = storedKpiSpec(actual, spec);
   const tols = effectiveSpec.kpi_tolerances || {};
   const derived = deriveStoredResultRows({ actual, expected, spec, scenarioType, diff, fallbackStatus: status });

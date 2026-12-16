@@ -23,6 +23,8 @@ const KPI_META_KEYS = new Set([
   "dates", "dates_iso", "log", "timings", "on_screen_selection",
   // Nested playwright maps — never KPI rows (keep aligned with KPI_VALUE_NOISE).
   "results_by_id", "diagnostics", "kpi_display", "locators",
+  // Reference-script diagnostics (Geography / crosstab) — not comparable KPIs.
+  "subtab", "metrics_check", "load_after_filters",
 ]);
 
 const KPI_NOISE_NORM = new Set(

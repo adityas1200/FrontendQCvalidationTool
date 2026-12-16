@@ -217,6 +217,68 @@ def test_list_status_parity_fixture():
     assert rollup == data["expected_rollup"]
 
 
+def test_bucket_latest_result_prefers_kpi_pass_over_stored_pending():
+    from rtb_backend.screens.status import bucket_latest_result
+
+    assert (
+        bucket_latest_result(
+            {
+                "status": "pending",
+                "actual": {"values": {"TRx Total": 10}},
+                "expected": {"values": {"TRx Total": 10}},
+            }
+        )
+        == "pass"
+    )
+    assert (
+        bucket_latest_result(
+            {
+                "status": "pending",
+                "actual": {"values": {"TRx Total": 9}},
+                "expected": {"values": {"TRx Total": 10}},
+            }
+        )
+        == "fail"
+    )
+    # No KPI evidence → keep infra classify (empty_extraction → fail).
+    assert bucket_latest_result({"status": "empty_extraction", "actual": {}, "expected": {}}) == "fail"
+    assert bucket_latest_result({"status": "pending"}) == "pending"
+
+
+def test_bucket_latest_result_uses_assertion_spec_configured_kpis():
+    """Screens ✓/✗ must ignore expected-only Refresh Date when KPIs are configured."""
+    from rtb_backend.screens.status import bucket_latest_result
+
+    row = {
+        "status": "fail",
+        "actual": {
+            "values": {
+                "Call Activity WE": "Dec 11 - 2026",
+                "Claims ME": "Sep 30 - 2026",
+                "Sales (NBRx)": "Nov 13 - 2026",
+            }
+        },
+        "expected": {
+            "values": {
+                "Call Activity WE": "Dec 11 - 2026",
+                "Claims ME": "Sep 30 - 2026",
+                "Sales (NBRx)": "Nov 13 - 2026",
+                "Refresh Date": "Dec 14 - 2026",
+                "Sales (NRx & TRx)": "Nov 27 - 2026",
+            }
+        },
+    }
+    spec = {
+        "kpis": ["Call Activity WE", "Claims ME", "Sales (NBRx)"],
+        "kpi_tolerances": {
+            "Call Activity WE": {"value": 0, "unit": "pct", "op": "eq"},
+            "Claims ME": {"value": 0, "unit": "pct", "op": "eq"},
+            "Sales (NBRx)": {"value": 0, "unit": "pct", "op": "eq"},
+        },
+    }
+    assert bucket_latest_result(row, assertion_spec=spec) == "pass"
+
+
 def test_auth_matrix(app_client, database_url):
     r = app_client.get("/api/v1/screens/tree")
     assert r.status_code == 401

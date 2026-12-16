@@ -17,8 +17,11 @@ import { StatusChip } from "@/components/StatusChip";
 import { StoredResultTable } from "@/components/StoredResultTable";
 import { deriveStoredResultStatus, storedRunLog, storedRunLogIsRca } from "@/lib/kpi-values";
 import { labelFromFilterMap } from "@/lib/latestTestResults";
-import { fetchCanonicalScript } from "@/lib/canonicalScript";
-import { fetchCanonicalScriptApi } from "@/api/scenarios";
+import {
+  SCENARIO_SCRIPT_STALE_MS,
+  fetchScenarioScriptRow,
+  scenarioScriptQueryKey,
+} from "@/lib/scenarioScriptQuery";
 import { ChevronDown, ChevronRight, Wrench, Pencil, Clock, Save, History, Play } from "lucide-react";
 import { toast } from "sonner";
 import { useExecutionLocks } from "@/hooks/useExecutionLocks";
@@ -85,17 +88,10 @@ export function ScenarioResultCard({
             result: l,
           }] : []));
   const { data: scriptInfo, isLoading: scriptInfoLoading } = useQuery({
-    queryKey: ["scenario-script-tolerance", scenarioId, rtb],
+    queryKey: scenarioScriptQueryKey(scenarioId, rtb),
     enabled: !!scenarioId,
-    queryFn: async () => {
-      if (rtb) {
-        const res = await fetchCanonicalScriptApi(scenarioId);
-        return res.script;
-      }
-      return (await fetchCanonicalScript(scenarioId, "assertion_spec")).data;
-    },
-    staleTime: 0,
-    refetchOnMount: "always",
+    queryFn: () => fetchScenarioScriptRow(scenarioId, rtb),
+    staleTime: SCENARIO_SCRIPT_STALE_MS,
   });
   const spec = (scriptInfo as any)?.assertion_spec;
   const pairsWithDerived = configuredPairs.map((p) => {

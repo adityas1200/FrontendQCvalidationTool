@@ -254,6 +254,53 @@ def duplicate_workstream(
     return writes.duplicate_workstream(db, workstream_id)
 
 
+@router.get("/api/v1/workstreams/{workstream_id}/schedules")
+def workstream_schedules(
+    workstream_id: UUID,
+    db: Annotated[Session, Depends(get_db)],
+    sess: Annotated[dict[str, Any], Depends(require_user)],
+) -> dict[str, Any]:
+    return service.list_workstream_schedules(
+        db, workstream_id, is_admin=_is_admin(sess)
+    )
+
+
+@router.post("/api/v1/workstreams/{workstream_id}/schedules", status_code=201)
+def create_workstream_schedule(
+    workstream_id: UUID,
+    body: ScheduleCreate,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[dict[str, Any], Depends(require_admin)],
+) -> dict[str, Any]:
+    return writes.create_workstream_schedule(db, workstream_id, body)
+
+
+@router.patch("/api/v1/workstreams/{workstream_id}/schedules/{schedule_id}")
+def patch_workstream_schedule(
+    workstream_id: UUID,
+    schedule_id: UUID,
+    body: SchedulePatch,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[dict[str, Any], Depends(require_admin)],
+) -> dict[str, Any]:
+    return writes.patch_workstream_schedule(db, workstream_id, schedule_id, body)
+
+
+@router.delete(
+    "/api/v1/workstreams/{workstream_id}/schedules/{schedule_id}",
+    status_code=204,
+    response_class=Response,
+)
+def delete_workstream_schedule(
+    workstream_id: UUID,
+    schedule_id: UUID,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[dict[str, Any], Depends(require_admin)],
+) -> Response:
+    writes.delete_workstream_schedule(db, workstream_id, schedule_id)
+    return Response(status_code=204)
+
+
 @router.post("/api/v1/screens", status_code=201)
 def create_screen(
     body: ScreenCreate,

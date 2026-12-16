@@ -39,6 +39,12 @@ SUMMARY_ALLOWLIST = frozenset(
         "in_progress",
         "source",
         "created_by",  # K3 audit — runs have no owner column; FE insert set none
+        # Brand (workstream) fan-out: child report runs store parent id so Runs
+        # can show one brand row instead of N separate screen runs.
+        "parent_run_id",
+        "concurrency",
+        "schedule_id",
+        "comparator",
     }
 )
 

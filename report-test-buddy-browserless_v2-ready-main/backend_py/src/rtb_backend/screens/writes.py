@@ -1467,6 +1467,21 @@ def create_schedule(
     db: Session, report_id: UUID, body: ScheduleCreate
 ) -> dict[str, Any]:
     get_report_or_404(db, report_id)
+    return _create_scope_schedule(db, scope_type="report", scope_id=report_id, body=body)
+
+
+def create_workstream_schedule(
+    db: Session, workstream_id: UUID, body: ScheduleCreate
+) -> dict[str, Any]:
+    _assert_workstream(db, str(workstream_id))
+    return _create_scope_schedule(
+        db, scope_type="workstream", scope_id=workstream_id, body=body
+    )
+
+
+def _create_scope_schedule(
+    db: Session, *, scope_type: str, scope_id: UUID, body: ScheduleCreate
+) -> dict[str, Any]:
     cron = (body.cron or "").strip()
     if not cron or len(cron) > 200:
         raise ApiError(400, "invalid_input")
@@ -1476,14 +1491,15 @@ def create_schedule(
             INSERT INTO public.schedules (
               id, scope_type, scope_id, cron, enabled, comparator, timezone
             ) VALUES (
-              gen_random_uuid(), 'report', CAST(:rid AS uuid), :cron, :enabled,
+              gen_random_uuid(), :stype, CAST(:sid AS uuid), :cron, :enabled,
               :comparator, :tz
             )
             RETURNING id, cron, enabled, comparator, timezone, created_at
             """
         ),
         {
-            "rid": str(report_id),
+            "stype": scope_type,
+            "sid": str(scope_id),
             "cron": cron,
             "enabled": body.enabled,
             "comparator": body.comparator,
@@ -1504,16 +1520,46 @@ def patch_schedule(
     db: Session, report_id: UUID, schedule_id: UUID, body: SchedulePatch
 ) -> dict[str, Any]:
     get_report_or_404(db, report_id)
+    return _patch_scope_schedule(
+        db,
+        scope_type="report",
+        scope_id=report_id,
+        schedule_id=schedule_id,
+        body=body,
+    )
+
+
+def patch_workstream_schedule(
+    db: Session, workstream_id: UUID, schedule_id: UUID, body: SchedulePatch
+) -> dict[str, Any]:
+    _assert_workstream(db, str(workstream_id))
+    return _patch_scope_schedule(
+        db,
+        scope_type="workstream",
+        scope_id=workstream_id,
+        schedule_id=schedule_id,
+        body=body,
+    )
+
+
+def _patch_scope_schedule(
+    db: Session,
+    *,
+    scope_type: str,
+    scope_id: UUID,
+    schedule_id: UUID,
+    body: SchedulePatch,
+) -> dict[str, Any]:
     exists = db.execute(
         text(
             """
             SELECT 1 FROM public.schedules
             WHERE id = CAST(:sid AS uuid)
-              AND scope_type = 'report'
-              AND scope_id = CAST(:rid AS uuid)
+              AND scope_type = :stype
+              AND scope_id = CAST(:scope AS uuid)
             """
         ),
-        {"sid": str(schedule_id), "rid": str(report_id)},
+        {"sid": str(schedule_id), "stype": scope_type, "scope": str(scope_id)},
     ).first()
     if not exists:
         raise ApiError(404, "not_found")
@@ -1558,17 +1604,37 @@ def patch_schedule(
 
 def delete_schedule(db: Session, report_id: UUID, schedule_id: UUID) -> dict[str, Any]:
     get_report_or_404(db, report_id)
+    return _delete_scope_schedule(
+        db, scope_type="report", scope_id=report_id, schedule_id=schedule_id
+    )
+
+
+def delete_workstream_schedule(
+    db: Session, workstream_id: UUID, schedule_id: UUID
+) -> dict[str, Any]:
+    _assert_workstream(db, str(workstream_id))
+    return _delete_scope_schedule(
+        db,
+        scope_type="workstream",
+        scope_id=workstream_id,
+        schedule_id=schedule_id,
+    )
+
+
+def _delete_scope_schedule(
+    db: Session, *, scope_type: str, scope_id: UUID, schedule_id: UUID
+) -> dict[str, Any]:
     result = db.execute(
         text(
             """
             DELETE FROM public.schedules
             WHERE id = CAST(:sid AS uuid)
-              AND scope_type = 'report'
-              AND scope_id = CAST(:rid AS uuid)
+              AND scope_type = :stype
+              AND scope_id = CAST(:scope AS uuid)
             RETURNING id
             """
         ),
-        {"sid": str(schedule_id), "rid": str(report_id)},
+        {"sid": str(schedule_id), "stype": scope_type, "scope": str(scope_id)},
     ).first()
     if not result:
         raise ApiError(404, "not_found")

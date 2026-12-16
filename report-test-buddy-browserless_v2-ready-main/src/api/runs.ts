@@ -32,6 +32,8 @@ export type RunRow = {
   finished_at: string | null;
   summary: RunSummary | null;
   result_counts?: RunResultCounts;
+  /** Workstream brand fan-out: child report run ids (results live on these). */
+  child_run_ids?: string[];
 };
 
 export type RunsListResponse = {
@@ -150,6 +152,13 @@ export function fetchRunProgress(runId: string) {
   return apiFetch<RunProgress>(`/api/v1/runs/${runId}/progress`);
 }
 
+/** One request: scenario_id → assertion_spec for every case in the run. */
+export function fetchRunAssertionSpecsByRun(runId: string) {
+  return apiFetch<{ run_id: string; specs: Record<string, Record<string, unknown>> }>(
+    `/api/v1/runs/${runId}/assertion-specs`,
+  );
+}
+
 export function fetchRunResults(
   runId: string,
   params: { limit?: number; offset?: number; include_payloads?: boolean } = {},
@@ -162,6 +171,61 @@ export function fetchRunResults(
   return apiFetch<RunResultsResponse>(
     `/api/v1/runs/${runId}/results${qs ? `?${qs}` : ""}`,
   );
+}
+
+/** Discover child report runs for a brand parent (fallback when child_run_ids absent). */
+export async function discoverChildRunIds(parentRunId: string): Promise<string[]> {
+  const listed = await fetchRuns({ limit: 200 });
+  return (listed.items || [])
+    .filter((row) => row.summary && (row.summary as any).parent_run_id === parentRunId)
+    .map((row) => row.id);
+}
+
+/**
+ * Brand suite results: merge parent + child report run rows so completed
+ * screens show pass/fail instead of staying pending placeholders.
+ */
+export async function fetchBrandSuiteResults(
+  runId: string,
+  parent: Pick<RunRow, "scope_type" | "summary" | "child_run_ids">,
+): Promise<RunResultRow[]> {
+  const parentRes = await fetchRunResults(runId, { include_payloads: true, limit: 2000 });
+  const byScenario = new Map<string, RunResultRow>();
+  for (const item of parentRes.items || []) {
+    if (item.scenario_id) byScenario.set(item.scenario_id, item);
+  }
+
+  const isBrand = parent.scope_type === "workstream" || Number(parent.summary?.child_count || 0) > 0;
+  if (!isBrand) return [...byScenario.values()];
+
+  let childIds = parent.child_run_ids?.length
+    ? [...parent.child_run_ids]
+    : await discoverChildRunIds(runId);
+
+  if (!childIds.length) return [...byScenario.values()];
+
+  const batches = await Promise.all(
+    childIds.map((cid) =>
+      fetchRunResults(cid, { include_payloads: true, limit: 500 }).catch(
+        () => ({ items: [] as RunResultRow[] }),
+      ),
+    ),
+  );
+  for (const batch of batches) {
+    for (const item of batch.items || []) {
+      if (!item.scenario_id) continue;
+      const prev = byScenario.get(item.scenario_id);
+      // Prefer a real child result over an empty/pending parent stub.
+      if (
+        !prev ||
+        prev.status === "pending" ||
+        (prev.actual == null && item.actual != null)
+      ) {
+        byScenario.set(item.scenario_id, item);
+      }
+    }
+  }
+  return [...byScenario.values()];
 }
 
 export function fetchRunResultDetail(runId: string, resultId: string) {

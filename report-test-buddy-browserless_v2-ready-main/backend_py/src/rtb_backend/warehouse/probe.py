@@ -43,8 +43,15 @@ HINTS: dict[str, list[str]] = {
     "auth_failed": [
         "Snowflake rejected the credentials. Confirm username and auth material.",
     ],
+    "ip_not_allowed": [
+        "Snowflake blocked this client's IP (network policy / allowlist).",
+        "Ask a Snowflake admin to allow the ECS/NAT egress IP(s) for this environment.",
+        "This is not a bad password — the account was reached but the source IP was denied.",
+    ],
     "network_failed": [
         "Could not reach Snowflake. Check network, proxy, and account host.",
+        "Confirm Account resolves (or set Host to the full *.snowflakecomputing.com / privatelink hostname).",
+        "Corporate DNS NXDOMAIN usually means the account locator is wrong or privatelink-only.",
     ],
     "timeout": [
         "Connection test timed out. Retry or check warehouse/role availability.",
@@ -53,6 +60,74 @@ HINTS: dict[str, list[str]] = {
         "Configured warehouse secret is unavailable on this server.",
     ],
 }
+
+
+def classify_snowflake_error(exc: BaseException) -> str:
+    """Map driver/OS errors to safe codes — never return exception text (may leak secrets)."""
+    name = type(exc).__name__.lower()
+    # Driver messages can include account/user; only match coarse tokens.
+    msg = str(exc or "").lower()
+    # Truncate before scanning so huge PEMs never linger in locals via str(exc).
+    msg = msg[:400]
+    if "timed out" in msg or "timeout" in name or "timeout" in msg:
+        return "timeout"
+    # Snowflake uses 250001 for several failures — check IP allowlist before auth.
+    # Typical text: "IP […] is not allowed to access Snowflake".
+    if (
+        "is not allowed to access snowflake" in msg
+        or "network policy" in msg
+        or ("not allowed" in msg and "ip" in msg)
+    ):
+        return "ip_not_allowed"
+    auth_tokens = (
+        "390100",
+        "390144",
+        "jwt",
+        "incorrect username",
+        "invalid credentials",
+        "login failed",
+        "private key",
+        "private_key",
+        "password was specified",
+        "authentication failed",
+        "unauthorized",
+    )
+    # 250001 alone is ambiguous (auth, IP policy, connect). Prefer specific phrases.
+    if any(t in msg for t in auth_tokens):
+        return "auth_failed"
+    if "250001" in msg and (
+        "password" in msg or "username" in msg or "credential" in msg or "jwt" in msg
+    ):
+        return "auth_failed"
+    net_tokens = (
+        "name or service not known",
+        "nodename nor servname",
+        "getaddrinfo",
+        "nxdomain",
+        "name resolution",
+        "failed to resolve",
+        "connection refused",
+        "connection reset",
+        "network is unreachable",
+        "no route to host",
+        "could not connect to snowflake",
+        "ssl",
+        "certificate",
+        "proxy",
+        "unreachable",
+        "errno 110",
+        "errno 111",
+        "errno -2",
+        "errno -3",
+    )
+    if any(t in msg for t in net_tokens) or any(
+        t in name for t in ("gaierror", "socket", "connection", "ssl", "proxy", "http")
+    ):
+        return "network_failed"
+    # Bare 250001 with no clearer signal → treat as connectivity (includes many IP/policy cases).
+    if "250001" in msg:
+        return "network_failed"
+    return "network_failed"
 
 
 class SnowflakeProbe(Protocol):
@@ -292,10 +367,11 @@ def _real_snowflake_probe(*, params: dict[str, Any], auth_mode: str) -> dict[str
                     conn.close()
                 except Exception:
                     pass
-    except Exception:
+    except Exception as exc:
         # Map to safe codes — never return/log driver text (may include account/user).
-        _log.info("warehouse_probe_failed auth_mode=%s", auth_mode)
-        return soft(ok=False, auth_mode=auth_mode, error="network_failed")
+        code = classify_snowflake_error(exc)
+        _log.info("warehouse_probe_failed auth_mode=%s error=%s", auth_mode, code)
+        return soft(ok=False, auth_mode=auth_mode, error=code)
     finally:
         if temp_path:
             try:

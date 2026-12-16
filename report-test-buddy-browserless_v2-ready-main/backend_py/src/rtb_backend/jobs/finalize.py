@@ -45,48 +45,67 @@ def _advisory_keys(run_id: str) -> tuple[int, int]:
 
 
 def _recount(db: Session, run_id: str) -> dict[str, int]:
-    row = db.execute(
+    """Count outcomes for finalize / workstream rollup.
+
+    Uses the same derived pass/fail as Runs Checks and Run Detail — raw
+    ``test_results.status`` can stay stale ``fail`` (e.g. trend_error sentinel
+    ``\"None\"``) while payloads re-derive to pass, which incorrectly marked
+    brand suites ``failed`` / ``comparison_failed``.
+    """
+    from rtb_backend.scenarios.assertion_specs import assertion_specs_for_scenarios
+    from rtb_backend.scenarios.result_status import _derived_result_status
+
+    rows = db.execute(
         text(
             """
-            SELECT
-              count(*)::int AS total,
-              count(*) FILTER (
-                WHERE lower(coalesce(status, '')) = ANY(CAST(:pass AS text[]))
-              )::int AS pass,
-              -- Deno agent-orchestrate L2941/L2952: deriveExecutionOutcome(row,
-              -- status=="pass" ? "pass" : status=="pending" ? "pending" : "fail") —
-              -- every other status (incl. browserless_timeout) counts as fail.
-              count(*) FILTER (
-                WHERE status IS NOT NULL
-                  AND lower(status) <> ''
-                  AND NOT lower(status) = ANY(CAST(:pass AS text[]))
-                  AND NOT lower(status) = ANY(CAST(:canc AS text[]))
-                  AND NOT lower(status) = ANY(CAST(:pend AS text[]))
-              )::int AS fail,
-              count(*) FILTER (
-                WHERE lower(coalesce(status, '')) = ANY(CAST(:canc AS text[]))
-              )::int AS cancelled,
-              count(*) FILTER (
-                WHERE lower(coalesce(status, '')) = ANY(CAST(:pend AS text[]))
-                   OR status IS NULL
-              )::int AS pending
+            SELECT id::text AS id,
+                   scenario_id::text AS scenario_id,
+                   status, actual, expected
             FROM public.test_results
             WHERE run_id = CAST(:rid AS uuid)
             """
         ),
+        {"rid": run_id},
+    ).mappings().all()
+
+    scenario_ids = sorted(
         {
-            "rid": run_id,
-            "pass": list(_PASS),
-            "canc": list(_CANCELLED),
-            "pend": list(_PENDING),
-        },
-    ).mappings().one()
+            str(r["scenario_id"] or "").strip()
+            for r in rows
+            if str(r.get("scenario_id") or "").strip()
+        }
+    )
+    specs = assertion_specs_for_scenarios(db, scenario_ids)
+
+    pass_n = fail_n = cancelled_n = pending_n = 0
+    for r in rows:
+        stored = str(r.get("status") or "").strip().lower()
+        if stored in _CANCELLED:
+            cancelled_n += 1
+            continue
+        derived = _derived_result_status(
+            r, assertion_spec=specs.get(str(r.get("scenario_id") or "").strip())
+        )
+        if derived == "pass":
+            pass_n += 1
+        elif derived == "pending":
+            pending_n += 1
+        elif derived == "fail":
+            fail_n += 1
+        elif stored in _PASS:
+            pass_n += 1
+        elif stored in _PENDING or stored == "":
+            pending_n += 1
+        else:
+            # browserless_timeout / empty_extraction / other terminal fails
+            fail_n += 1
+
     return {
-        "pass": int(row["pass"] or 0),
-        "fail": int(row["fail"] or 0),
-        "cancelled": int(row["cancelled"] or 0),
-        "pending": int(row["pending"] or 0),
-        "total": int(row["total"] or 0),
+        "pass": pass_n,
+        "fail": fail_n,
+        "cancelled": cancelled_n,
+        "pending": pending_n,
+        "total": len(rows),
     }
 
 
@@ -143,6 +162,7 @@ def _bump_workstream_parent(
     report_id: str,
     child_status: str,
     counts: dict[str, int],
+    account_error: str | None = None,
 ) -> None:
     """Parity with Deno finalizeChild / finalize_workstream_report (done >= child_count)."""
     k1, k2 = _advisory_keys(parent_run_id)
@@ -169,11 +189,22 @@ def _bump_workstream_parent(
         return
 
     had_error = child_status in ("failed", "cancelled") or counts["fail"] > 0
+    if account_error:
+        child_error: str | None = account_error
+    elif child_status == "cancelled" or int(counts.get("cancelled") or 0) > 0:
+        child_error = "cancelled"
+    elif int(counts.get("fail") or 0) > 0:
+        # Child run finished; KPI/comparison failures — not an infra hang.
+        child_error = "comparison_failed"
+    elif child_status == "failed":
+        child_error = "child_failed"
+    else:
+        child_error = None
     reports[report_id] = {
         "status": "error" if had_error else "done",
         "pass": counts["pass"],
         "fail": counts["fail"] + counts["cancelled"],
-        "error": "child_failed" if had_error else None,
+        "error": child_error,
     }
     done = len(reports)
     child_count = int(summary.get("child_count") or 0)
@@ -257,6 +288,7 @@ def finalize_run(db: Session, run_id: str | UUID | None) -> str | None:
         summary = _summary_dict(run["summary"])
         child_count = int(summary.get("child_count") or 0)
         done = int(summary.get("done") or 0)
+        active_jobs = _active_job_count(db, rid)
         active_children = int(
             db.execute(
                 text(
@@ -271,9 +303,8 @@ def finalize_run(db: Session, run_id: str | UUID | None) -> str | None:
             ).scalar()
             or 0
         )
-        if _active_job_count(db, rid) > 0 or active_children > 0 or (
-            child_count > 0 and done < child_count
-        ):
+        # Still expanding / executing children — keep parent running.
+        if active_jobs > 0 or active_children > 0:
             summary["in_progress"] = True
             db.execute(
                 text(
@@ -305,6 +336,34 @@ def finalize_run(db: Session, run_id: str | UUID | None) -> str | None:
                 },
             )
             return "completed"
+        if done < child_count:
+            # All jobs/children idle but rollup incomplete: orchestrate_report jobs
+            # failed/cancelled without creating report runs (or never bumped `done`).
+            # Close as failed so orphan_run_sweep cannot spin forever on this parent.
+            missing = child_count - done
+            summary["done"] = child_count
+            summary["fail"] = int(summary.get("fail") or 0) + missing
+            summary["in_progress"] = False
+            summary["error"] = summary.get("error") or "workstream_children_incomplete"
+            db.execute(
+                text(
+                    """
+                    UPDATE public.runs
+                    SET status = 'failed', finished_at = now(),
+                        summary = CAST(:sum AS jsonb)
+                    WHERE id = CAST(:id AS uuid) AND status = 'running'
+                    """
+                ),
+                {"id": rid, "sum": json_dumps(summary)},
+            )
+            _log.info(
+                "workstream_parent_incomplete run_id=%s done=%s/%s missing=%s",
+                rid[:8],
+                done,
+                child_count,
+                missing,
+            )
+            return "failed"
         # done >= child_count already applied by _bump_workstream_parent
         return str(run["status"] or "running")
 

@@ -459,6 +459,47 @@ def test_schedule_admin_matrix(app_client, database_url):
     assert deleted.status_code == 204
 
 
+def test_workstream_schedule_admin_matrix(app_client, database_url):
+    ids = _seed_tree(database_url)
+    _login(app_client, database_url, email="ws-sched-user@example.com", role="user")
+    r = app_client.post(
+        f"/api/v1/workstreams/{ids['ws']}/schedules",
+        json={"cron": "0 7 * * 1-5", "comparator": "eq", "timezone": "UTC"},
+        headers=CSRF,
+    )
+    assert r.status_code == 403
+    assert r.json() == {"error": "admin_required"}
+
+    app_client.cookies.clear()
+    _login(app_client, database_url, email="ws-sched-admin@example.com", role="admin")
+    listed_empty = app_client.get(f"/api/v1/workstreams/{ids['ws']}/schedules")
+    assert listed_empty.status_code == 200
+    assert listed_empty.json()["admin_only"] is False
+    assert listed_empty.json()["items"] == []
+
+    created = app_client.post(
+        f"/api/v1/workstreams/{ids['ws']}/schedules",
+        json={"cron": "0 7 * * 1-5", "comparator": "eq", "timezone": "UTC"},
+        headers=CSRF,
+    )
+    assert created.status_code == 201
+    sid = created.json()["id"]
+    listed = app_client.get(f"/api/v1/workstreams/{ids['ws']}/schedules")
+    assert listed.status_code == 200
+    assert any(i["id"] == sid for i in listed.json()["items"])
+    patched = app_client.patch(
+        f"/api/v1/workstreams/{ids['ws']}/schedules/{sid}",
+        json={"enabled": False},
+        headers=CSRF,
+    )
+    assert patched.status_code == 200
+    assert patched.json()["enabled"] is False
+    deleted = app_client.delete(
+        f"/api/v1/workstreams/{ids['ws']}/schedules/{sid}", headers=CSRF
+    )
+    assert deleted.status_code == 204
+
+
 def test_cancel_and_delete_run(app_client, database_url):
     ids = _seed_tree(database_url)
     _login(app_client, database_url, email="run-w@example.com")

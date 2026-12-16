@@ -10,7 +10,6 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from rtb_backend.auth.audit import write_admin_audit
-from rtb_backend.browserless.kpis import flatten_stored_side, status_from_kpi_maps
 from rtb_backend.errors import ApiError
 from rtb_backend.json_codec import json_dumps
 from rtb_backend.runs.sanitize import (
@@ -18,6 +17,10 @@ from rtb_backend.runs.sanitize import (
     sanitize_payload,
     sanitize_text,
     screenshot_view,
+)
+from rtb_backend.scenarios.result_status import (
+    _derived_result_status,
+    _parse_jsonb,
 )
 from rtb_backend.scenarios.schemas import (
     HISTORY_DAYS_DEFAULT,
@@ -31,6 +34,12 @@ from rtb_backend.scenarios.schemas import (
 )
 from rtb_backend.scenarios.service import _as_uuid, get_scenario_or_404
 
+# Re-export for callers that still import from this module.
+__all__ = (
+    "_derived_result_status",
+    "_parse_jsonb",
+)
+
 
 def _clamp(n: int, default: int, lo: int, hi: int) -> int:
     if n <= 0:
@@ -43,33 +52,6 @@ def _json_size_ok(val: Any) -> bool:
         return True
     blob = json_dumps(val, separators=(",", ":"))
     return len(blob.encode("utf-8")) <= RESULT_JSON_MAX
-
-
-def _parse_jsonb(val: Any) -> Any:
-    if isinstance(val, str):
-        try:
-            return json.loads(val)
-        except json.JSONDecodeError:
-            return None
-    return val
-
-
-def _derived_result_status(row: Any) -> str:
-    """Recompute pass/fail from stored payloads so history matches Runs/Latest."""
-    stored = str(row.get("status") or "pending").lower()
-    if stored in ("pass", "fail", "pending"):
-        base = stored
-    else:
-        base = "pending"
-    actual = _parse_jsonb(row.get("actual"))
-    expected = _parse_jsonb(row.get("expected"))
-    if not isinstance(actual, dict) and not isinstance(expected, dict):
-        return base
-    a = flatten_stored_side(actual if isinstance(actual, dict) else {})
-    e = flatten_stored_side(expected if isinstance(expected, dict) else {})
-    if not a and not e:
-        return base
-    return status_from_kpi_maps(a, e, scrape_failed=False)
 
 
 def _result_meta(row: Any) -> dict[str, Any]:

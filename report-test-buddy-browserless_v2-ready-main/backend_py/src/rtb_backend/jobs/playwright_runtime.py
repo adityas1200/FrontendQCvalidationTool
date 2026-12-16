@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
 import threading
 import time
 from typing import Any
@@ -317,12 +316,25 @@ def _resolve_creds_and_url(
 
 
 def _looks_like_login_failure(payload: dict[str, Any] | None) -> bool:
+    """Structured auth classifier only — never scan whole JSON for the word ``login``.
+
+    Date templates return ``timings.login`` (phase duration). The old whole-payload
+    regex treated that as ``login_failed`` and aborted successful Browserless runs.
+    """
     if not payload:
         return False
-    blob = json.dumps(payload, default=str).lower()
-    return bool(
-        re.search(r"login|sign[- ]?in|auth(entication)? failed|invalid credentials|mstr.*password", blob)
-    )
+    from rtb_backend.jobs.persist_manual_run import looks_like_login_failure
+
+    # Browserless wrap shape: { ok, error, result, url } — also accept FE { extracted }.
+    if looks_like_login_failure(payload):
+        return True
+    inner = payload.get("result") if isinstance(payload.get("result"), dict) else None
+    if inner and looks_like_login_failure(inner):
+        return True
+    extracted = payload.get("extracted") if isinstance(payload.get("extracted"), dict) else None
+    if extracted and looks_like_login_failure(extracted):
+        return True
+    return False
 
 
 def handle_playwright_runtime(job: dict) -> tuple[str, str | None, str | None]:

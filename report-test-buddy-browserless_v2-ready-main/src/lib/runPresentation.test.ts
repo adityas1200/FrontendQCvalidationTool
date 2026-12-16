@@ -63,4 +63,76 @@ describe("consistent run presentation", () => {
     expect(counts).toEqual({ pass: 1, fail: 0, pending: 0, total: 1 });
     expect(presentedRunStatus({ status: "completed", summary: { pass: 1, fail: 0, total: 1 } }, counts)).toBe("completed");
   });
+
+  it("does not fail warehouse matches when expected.where_clause is present without assertion specs", () => {
+    // Run Detail header derives without/before specs; where_clause must stay noise.
+    const warehouse = {
+      scenario_id: scenarioId,
+      status: "pass",
+      scenarios: { type: "warehouse_match" },
+      actual: { values: { "Blink TRx": 341 }, error: null, filter: "Total | Total | All", combo_id: "c1" },
+      expected: {
+        values: { "Blink TRx": 341 },
+        error: null,
+        source: "snowflake",
+        where_clause: "\"TM_BCKT\" = 'Latest Week' AND \"SALE_ORG_DESC\" = 'All'",
+        row: { BLINK_TRX: "341" },
+        sql: { ok: true },
+      },
+      diff: {},
+    };
+    // Empty spec object (key present) = no configured KPIs → compare extracts.
+    const counts = countRunCases(deriveRunResults([warehouse], { [scenarioId]: {} }));
+    expect(counts).toEqual({ pass: 1, fail: 0, pending: 0, total: 1 });
+  });
+
+  it("ignores pipe-separated filter labels in expected.values without assertion specs", () => {
+    const allKpis = {
+      scenario_id: scenarioId,
+      status: "fail",
+      scenarios: { type: "reference_match" },
+      actual: {
+        values: { "Blink TRx": 341, "TRx Total": 35415.9 },
+        error: null,
+      },
+      expected: {
+        values: {
+          "Blink TRx": 341,
+          "TRx Total": 35415.9,
+          "Total | Total | Total | All | Latest Week | Total": null,
+        },
+        error: null,
+      },
+      diff: {},
+    };
+    const counts = countRunCases(deriveRunResults([allKpis], { [scenarioId]: {} }));
+    expect(counts).toEqual({ pass: 1, fail: 0, pending: 0, total: 1 });
+  });
+
+  it("does not all-key false-fail when the scenario is absent from the specs map", () => {
+    // Mimics assertion-specs still loading / not yet keyed — keep stored status.
+    const rowCount = {
+      scenario_id: scenarioId,
+      status: "pass",
+      scenarios: { type: "reference_match" },
+      actual: { values: { "Row Count": 435 } },
+      expected: {
+        values: {
+          "Row Count": 435,
+          "Which accounts are purchasing Kerendia?": 435,
+        },
+      },
+      diff: {
+        "Which accounts are purchasing Kerendia?": { error: "no_value" },
+      },
+    };
+    const withoutEntry = countRunCases(deriveRunResults([rowCount], {}));
+    expect(withoutEntry).toEqual({ pass: 1, fail: 0, pending: 0, total: 1 });
+    const withConfigured = countRunCases(
+      deriveRunResults([rowCount], {
+        [scenarioId]: { kpis: ["Row Count"], kpi_tolerances: { "Row Count": { op: "eq", unit: "pct", value: 0 } } },
+      }),
+    );
+    expect(withConfigured).toEqual({ pass: 1, fail: 0, pending: 0, total: 1 });
+  });
 });

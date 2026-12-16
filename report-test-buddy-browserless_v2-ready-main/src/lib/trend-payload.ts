@@ -18,6 +18,14 @@ export type TrendView = {
 
 const GRAIN_NAMES = ["Weekly", "Monthly", "Quarterly"] as const;
 
+/** Scripts often write Python-ish sentinels ("None") instead of null. */
+function normalizeTrendError(value: any): string | null {
+  if (value == null) return null;
+  const text = String(value).trim();
+  if (!text || /^(none|null|undefined|n\/a|nan)$/i.test(text)) return null;
+  return text;
+}
+
 function periodsFromTableData(td: any): string[] {
   if (!td || typeof td !== "object") return [];
   const headers = Array.isArray(td.headers) ? td.headers : [];
@@ -51,7 +59,7 @@ function grainFromMap(map: any, name: string): TrendGrain | null {
   const scoreKey = `Trend check ${name}`;
   const rawScore = map[scoreKey] ?? (name === "Weekly" || !map["Trend check Weekly"] ? map["Trend check"] : undefined);
   const score = rawScore == null ? null : Number(rawScore);
-  const trend_error = map.trend_error ? String(map.trend_error) : null;
+  const trend_error = normalizeTrendError(map.trend_error);
   if (!periods.length && consecutive == null && score == null && !trend_error && !missing.length) return null;
   return { name, periods, missing, consecutive, trend_error, score };
 }
@@ -75,20 +83,31 @@ function collectMaps(src: any, depth = 0, out: any[] = [], seen = new Set<any>()
   return out;
 }
 
+function numericGrainScore(map: any, name: string): number | null {
+  if (!map || typeof map !== "object") return null;
+  const raw = map[`Trend check ${name}`] ?? map[name];
+  if (raw == null || typeof raw === "object") return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
 function grainsFromObject(grainMap: any, parent?: any): TrendGrain[] {
   if (!grainMap || typeof grainMap !== "object" || Array.isArray(grainMap)) return [];
   return GRAIN_NAMES.map((name) => {
     const one = grainMap[name];
     if (!one || typeof one !== "object") {
-      const score = parent?.[`Trend check ${name}`];
+      // Bare numeric scores: values.Weekly = 1 (orchestrate / trend scripts).
+      const score = parent?.[`Trend check ${name}`] ?? (typeof one === "number" || typeof one === "string" ? one : null);
       if (score == null) return null;
+      const n = Number(score);
+      if (!Number.isFinite(n)) return null;
       return {
         name,
         periods: [],
         missing: [],
-        consecutive: Number(score) === 1 ? true : Number(score) === 0 ? false : null,
+        consecutive: n === 1 ? true : n === 0 ? false : null,
         trend_error: null,
-        score: Number(score),
+        score: n,
       } as TrendGrain;
     }
     return grainFromMap({ ...one, [`Trend check ${name}`]: one.consecutive === true ? 1 : one.consecutive === false ? 0 : parent?.[`Trend check ${name}`] }, name);
@@ -98,18 +117,25 @@ function grainsFromObject(grainMap: any, parent?: any): TrendGrain[] {
 function synthesizeFromScores(map: any): TrendGrain[] {
   if (!map || typeof map !== "object") return [];
   return GRAIN_NAMES.map((name) => {
-    const score = map[`Trend check ${name}`];
-    if (score == null && !(name === "Weekly" && map["Trend check"] != null && map["Trend check Weekly"] == null && map["Trend check Monthly"] == null)) {
+    const score = numericGrainScore(map, name);
+    const onlyOverall =
+      score == null &&
+      name === "Weekly" &&
+      map["Trend check"] != null &&
+      map["Trend check Weekly"] == null &&
+      map["Trend check Monthly"] == null &&
+      map.Weekly == null;
+    if (score == null && !onlyOverall) {
       return null;
     }
-    const n = score == null ? Number(map["Trend check"]) : Number(score);
-    const fromRoot = name === "Weekly" || GRAIN_NAMES.every((g) => map[`Trend check ${g}`] == null)
+    const n = score == null ? Number(map["Trend check"]) : score;
+    const fromRoot = name === "Weekly" || GRAIN_NAMES.every((g) => numericGrainScore(map, g) == null)
       ? grainFromMap(map, name)
       : null;
     if (fromRoot && fromRoot.periods.length) return { ...fromRoot, name };
     return {
       name,
-      periods: Array.isArray(map.periods) && GRAIN_NAMES.filter((g) => map[`Trend check ${g}`] != null).length <= 1
+      periods: Array.isArray(map.periods) && GRAIN_NAMES.filter((g) => numericGrainScore(map, g) != null).length <= 1
         ? map.periods.map((p: any) => String(p))
         : [],
       missing: [],
@@ -157,7 +183,7 @@ export function pickTrendView(...sources: any[]): TrendView | null {
         grains,
         consecutive,
         score: consecutive === true ? 1 : consecutive === false ? 0 : map["Trend check"] != null ? Number(map["Trend check"]) : null,
-        trend_error: map.trend_error ? String(map.trend_error) : null,
+        trend_error: normalizeTrendError(map.trend_error),
       };
       if (rank(cand) > rank(best)) best = cand;
     }

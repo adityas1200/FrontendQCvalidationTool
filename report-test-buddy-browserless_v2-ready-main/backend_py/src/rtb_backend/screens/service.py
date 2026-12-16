@@ -9,7 +9,8 @@ from sqlalchemy.orm import Session
 from rtb_backend.dashboard.combo import distinct_latest_per_combo, scenario_overall_status
 from rtb_backend.dashboard.service import escape_like
 from rtb_backend.errors import ApiError
-from rtb_backend.screens.status import rollup_from_latest_map
+from rtb_backend.scenarios.assertion_specs import assertion_specs_for_scenarios
+from rtb_backend.screens.status import bucket_latest_result, rollup_from_latest_map
 
 DEFAULT_TREE_LIMIT = 2000
 DEFAULT_SCENARIO_LIMIT = 500
@@ -160,11 +161,13 @@ def build_tree(
         scen_ids = [str(s["id"]) for s in scen_rows]
         latest_status: dict[str, str | None] = {}
         if scen_ids:
+            specs_by_scenario = assertion_specs_for_scenarios(db, scen_ids)
             # Newest first; first row per scenario_id wins (single-latest semantics).
+            # Load actual/expected so Screens ✓/✗ match brand Run Detail (KPI-derived).
             for r in db.execute(
                 text(
                     """
-                    SELECT scenario_id, status
+                    SELECT scenario_id, status, actual, expected
                     FROM public.test_results
                     WHERE scenario_id = ANY(CAST(:ids AS uuid[]))
                     ORDER BY created_at DESC, id ASC
@@ -174,7 +177,10 @@ def build_tree(
             ).mappings().all():
                 sid = str(r["scenario_id"])
                 if sid not in latest_status:
-                    latest_status[sid] = r.get("status")
+                    latest_status[sid] = bucket_latest_result(
+                        dict(r),
+                        assertion_spec=specs_by_scenario.get(sid),
+                    )
         status_by_report = rollup_from_latest_map(scen_rows, latest_status)
         for sid in screen_ids:
             status_by_report.setdefault(
@@ -469,6 +475,38 @@ def list_schedules(
     db: Session, report_id: UUID, *, is_admin: bool
 ) -> dict[str, Any]:
     get_report_or_404(db, report_id)
+    return _list_schedules_for_scope(
+        db, scope_type="report", scope_id=report_id, is_admin=is_admin
+    )
+
+
+def list_workstream_schedules(
+    db: Session, workstream_id: UUID, *, is_admin: bool
+) -> dict[str, Any]:
+    _get_workstream_or_404(db, workstream_id)
+    return _list_schedules_for_scope(
+        db, scope_type="workstream", scope_id=workstream_id, is_admin=is_admin
+    )
+
+
+def _get_workstream_or_404(db: Session, workstream_id: UUID) -> dict[str, Any]:
+    row = db.execute(
+        text(
+            """
+            SELECT id, name FROM public.workstreams
+            WHERE id = CAST(:id AS uuid)
+            """
+        ),
+        {"id": str(workstream_id)},
+    ).mappings().first()
+    if not row:
+        raise ApiError(404, "not_found")
+    return dict(row)
+
+
+def _list_schedules_for_scope(
+    db: Session, *, scope_type: str, scope_id: UUID, is_admin: bool
+) -> dict[str, Any]:
     if not is_admin:
         # Match RLS: empty list, not an error.
         return {"items": [], "admin_only": True}
@@ -480,12 +518,12 @@ def list_schedules(
                 SELECT id, scope_type, scope_id, cron, enabled, last_run_at,
                        next_run_at, created_at, comparator, timezone
                 FROM public.schedules
-                WHERE scope_type = 'report'
-                  AND scope_id = CAST(:rid AS uuid)
+                WHERE scope_type = :stype
+                  AND scope_id = CAST(:sid AS uuid)
                 ORDER BY created_at DESC
                 """
             ),
-            {"rid": str(report_id)},
+            {"stype": scope_type, "sid": str(scope_id)},
         ).mappings().all()
     ]
     return {"items": items, "admin_only": False}
