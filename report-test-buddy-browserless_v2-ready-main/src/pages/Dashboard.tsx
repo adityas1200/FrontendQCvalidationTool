@@ -10,7 +10,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Link, useNavigate } from "react-router-dom";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { toast } from "sonner";
-import { fetchFilterMatrixByScenarioIds, fetchLatestRunResultsByScenarioIds, overallStatusFromComboPairs, pairCombosWithResults } from "@/lib/latestTestResults";
+import { fetchCoveringRunResultsByScenarios, fetchFilterMatrixByScenarioIds, overallStatusFromComboPairs, pairCombosWithResults } from "@/lib/latestTestResults";
 
 type Row = {
   scenario: any;
@@ -39,7 +39,10 @@ export default function Dashboard() {
       }),
   });
 
-  const { data: rows } = useQuery<Row[]>({
+  const { data: sbDashboard } = useQuery<{
+    rows: Row[];
+    lastRunByReport: Record<string, string>;
+  }>({
     queryKey: ["dashboard-scenarios"],
     enabled: !rtb,
     queryFn: async () => {
@@ -49,14 +52,18 @@ export default function Dashboard() {
           .select("id, title, criticality, type, report_id, reports(id, name, workstream_id, workstreams(id, name))")
           .eq("deferred", false)
           .limit(2000)).data ?? [];
-      const ids = scenarios.map((s: any) => s.id);
-      const latest = await fetchLatestRunResultsByScenarioIds(
-        ids,
+      const scopes = scenarios.map((s: any) => ({
+        id: s.id,
+        report_id: s.report_id,
+        workstream_id: s.reports?.workstream_id ?? null,
+      }));
+      const { resultsByScenario, lastRunByReport } = await fetchCoveringRunResultsByScenarios(
+        scopes,
         "id, scenario_id, run_id, status, criticality, severity, analysis, expected, actual, created_at",
       );
-      const matrix = await fetchFilterMatrixByScenarioIds(ids);
-      return scenarios.map((s: any) => {
-        const results = latest.get(s.id) || [];
+      const matrix = await fetchFilterMatrixByScenarioIds(scenarios.map((s: any) => s.id));
+      const rows = scenarios.map((s: any) => {
+        const results = resultsByScenario.get(s.id) || [];
         const pairs = pairCombosWithResults(matrix.get(s.id) || [], results);
         const overallStatus = overallStatusFromComboPairs(
           pairs,
@@ -64,27 +71,11 @@ export default function Dashboard() {
         );
         return { scenario: s, latest: results[0] || null, overallStatus };
       });
+      return { rows, lastRunByReport };
     },
   });
-
-  const { data: lastRunByReportSb } = useQuery<Record<string, string>>({
-    queryKey: ["dashboard-last-run-by-report"],
-    enabled: !rtb,
-    queryFn: async () => {
-      const { data } = await supabase
-        .from("runs")
-        .select("id, scope_type, scope_id, started_at")
-        .eq("scope_type", "report")
-        .order("started_at", { ascending: false })
-        .limit(2000);
-      const map: Record<string, string> = {};
-      for (const r of data || []) {
-        const sid = (r as any).scope_id as string;
-        if (sid && !map[sid]) map[sid] = (r as any).id;
-      }
-      return map;
-    },
-  });
+  const rows = sbDashboard?.rows;
+  const lastRunByReportSb = sbDashboard?.lastRunByReport;
 
   const rtbRows: Row[] = useMemo(() => {
     if (!rtbSummary) return [];

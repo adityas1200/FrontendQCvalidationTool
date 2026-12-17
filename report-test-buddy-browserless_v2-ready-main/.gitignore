@@ -60,3 +60,10 @@ bl-*.json
 tmp-*.json
 *.egg-info/
 tmp-*.mjs
+
+# One-off local maintenance utilities — never include in the Vite public bundle
+scripts/local/
+public/patch-*
+public/*.mjs
+backend_py/.pytest_cache/
+vitest-out.json

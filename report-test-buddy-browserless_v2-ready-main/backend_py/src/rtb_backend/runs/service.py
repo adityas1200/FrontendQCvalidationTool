@@ -51,29 +51,43 @@ def _summary_as_dict(raw: Any) -> dict[str, Any]:
 def _heal_failed_when_all_pass(
     db: Session, row: dict[str, Any], counts: dict[str, int] | None
 ) -> dict[str, Any]:
-    """Rewrite stale ``failed`` → ``completed`` when derived Checks are all pass.
+    """Rewrite stale ``failed`` → ``completed`` when execution finished.
 
-    Brand finalize used to roll up raw stored fails (false trend_error sentinels,
-    etc.) while UI chips re-derived pass — leaving suites red with 0 ✗.
+    - All derived Checks pass (legacy false trend_error rollups).
+    - Or every scenario executed and the only child errors are
+      ``comparison_failed`` (KPI outcomes must not keep the suite red).
     """
     if not counts:
         return row
     if str(row.get("status") or "") != "failed":
         return row
-    if int(counts.get("fail") or 0) > 0 or int(counts.get("pending") or 0) > 0:
+    if int(counts.get("pending") or 0) > 0:
         return row
-    if int(counts.get("pass") or 0) <= 0:
+    if int(counts.get("pass") or 0) + int(counts.get("fail") or 0) <= 0:
         return row
     summary = _summary_as_dict(row.get("summary"))
     err = str(summary.get("error") or "").strip()
     if err in _KEEP_FAILED_SUMMARY_ERRORS:
         return row
+    if err and err != "comparison_failed":
+        return row
 
-    summary["pass"] = int(counts.get("pass") or 0)
-    summary["fail"] = 0
-    summary["pending"] = int(counts.get("pending") or 0)
-    summary["total"] = int(counts.get("total") or summary.get("total") or 0)
     reports = summary.get("reports")
+    fail_n = int(counts.get("fail") or 0)
+    if isinstance(reports, dict) and reports:
+        for rep in reports.values():
+            if not isinstance(rep, dict):
+                continue
+            if str(rep.get("status") or "") != "error":
+                continue
+            if str(rep.get("error") or "") != "comparison_failed":
+                return row  # infra / cancelled / child_failed — keep failed
+
+    # All-pass: clear comparison_failed markers. Mixed pass/fail: keep fail counts.
+    summary["pass"] = int(counts.get("pass") or 0)
+    summary["fail"] = fail_n
+    summary["pending"] = 0
+    summary["total"] = int(counts.get("total") or summary.get("total") or 0)
     if isinstance(reports, dict):
         fixed_reports: dict[str, Any] = {}
         for rid, rep in reports.items():
@@ -82,9 +96,10 @@ def _heal_failed_when_all_pass(
                 continue
             rv = dict(rep)
             if rv.get("error") == "comparison_failed":
-                rv["fail"] = 0
                 rv["status"] = "done"
-                rv["error"] = None
+                if fail_n == 0:
+                    rv["fail"] = 0
+                    rv["error"] = None
             fixed_reports[rid] = rv
         summary["reports"] = fixed_reports
 

@@ -652,9 +652,8 @@ def test_warehouse_decimal_persists_rest_text_and_compares_like_deno(
     assert row["status"] == expected_status
     assert expected["row"]["revenue"] == format(sql_value, "f")
     assert expected["values"]["revenue"] == float(sql_value)
-    # Current persisted lifecycle matches the existing Python finalizer; timing/finalization
-    # parity differences are documented only in PROPOSED_FOR_MAYANK.md in this round.
-    assert run["status"] == ("completed" if expected_status == "pass" else "failed")
+    # All scenarios executed — comparison fail/pass both land as completed.
+    assert run["status"] == "completed"
 
 
 def test_warehouse_error_one_combo_continues(app_client, database_url, monkeypatch):

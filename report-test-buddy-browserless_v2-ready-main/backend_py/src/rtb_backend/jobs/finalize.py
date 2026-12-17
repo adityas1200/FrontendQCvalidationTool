@@ -142,13 +142,14 @@ def _had_worker_lost(db: Session, run_id: str) -> bool:
 
 
 def _decide_status(counts: dict[str, int], *, worker_lost: bool) -> str:
-    """Deno L2958–2960: pending→running; fail→failed; cancelled→cancelled; else completed.
+    """Lifecycle when every scenario has finished executing.
 
-    worker_lost with no successful completion → failed (incomplete suite).
+    pending→running; cancelled→cancelled; worker_lost→failed (incomplete).
+    KPI/comparison fails stay in counts — lifecycle is still completed.
     """
     if counts["pending"] > 0:
         return "running"
-    if counts["fail"] > 0 or worker_lost:
+    if worker_lost:
         return "failed"
     if counts["cancelled"] > 0:
         return "cancelled"
@@ -188,20 +189,24 @@ def _bump_workstream_parent(
         # Idempotent — already accounted
         return
 
-    had_error = child_status in ("failed", "cancelled") or counts["fail"] > 0
+    # Infra/incomplete only — KPI comparison fails do not fail the parent lifecycle.
     if account_error:
         child_error: str | None = account_error
+        infra_error = True
     elif child_status == "cancelled" or int(counts.get("cancelled") or 0) > 0:
         child_error = "cancelled"
-    elif int(counts.get("fail") or 0) > 0:
-        # Child run finished; KPI/comparison failures — not an infra hang.
-        child_error = "comparison_failed"
+        infra_error = True
     elif child_status == "failed":
         child_error = "child_failed"
+        infra_error = True
+    elif int(counts.get("fail") or 0) > 0:
+        child_error = "comparison_failed"
+        infra_error = False
     else:
         child_error = None
+        infra_error = False
     reports[report_id] = {
-        "status": "error" if had_error else "done",
+        "status": "error" if infra_error else "done",
         "pass": counts["pass"],
         "fail": counts["fail"] + counts["cancelled"],
         "error": child_error,
@@ -215,10 +220,10 @@ def _bump_workstream_parent(
     summary["total"] = int(summary.get("total") or 0) + counts["total"]
 
     if child_count > 0 and done >= child_count:
-        failed_reports = sum(
+        infra_reports = sum(
             1 for r in reports.values() if isinstance(r, dict) and r.get("status") == "error"
         )
-        new_status = "failed" if failed_reports > 0 else "completed"
+        new_status = "failed" if infra_reports > 0 else "completed"
         db.execute(
             text(
                 """

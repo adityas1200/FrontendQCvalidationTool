@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 from uuid import UUID
 
@@ -11,11 +12,204 @@ from rtb_backend.dashboard.combo import distinct_latest_per_combo, scenario_over
 NO_WORKSTREAM_ID = "00000000-0000-0000-0000-000000000000"
 NO_WORKSTREAM_NAME = "(No workstream)"
 DEFAULT_LIMIT = 2000
+_TERMINAL_RUN_STATUSES = ("completed", "failed")
 
 
 def escape_like(q: str) -> str:
     """Escape %, _, and \\ for ILIKE … ESCAPE '\\'."""
     return q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _resolve_covering_runs(
+    db: Session,
+    scenarios: list[dict[str, Any]],
+) -> tuple[dict[str, str | None], dict[str, set[str]], dict[str, str]]:
+    """Latest covering run per scenario and physical run ids for result lookup.
+
+    A covering run is the newest completed/failed run whose scope is this
+    scenario, its report, or its workstream. Brand parents expand to child
+    report runs (same as Runs ``result_counts``).
+    """
+    covering_by_scenario: dict[str, str | None] = {
+        str(s["id"]): None for s in scenarios
+    }
+    physical_by_covering: dict[str, set[str]] = {}
+    last_run_by_report: dict[str, str] = {}
+    if not scenarios:
+        return covering_by_scenario, physical_by_covering, last_run_by_report
+
+    scenario_ids = [str(s["id"]) for s in scenarios]
+    report_ids = sorted(
+        {
+            str(s["report_id"])
+            for s in scenarios
+            if s.get("report_id") is not None
+        }
+    )
+    workstream_ids = sorted(
+        {
+            str(s["workstream_id"])
+            for s in scenarios
+            if s.get("workstream_id") is not None
+        }
+    )
+
+    runs = [
+        dict(r)
+        for r in db.execute(
+            text(
+                """
+                SELECT id::text AS id,
+                       scope_type,
+                       scope_id::text AS scope_id,
+                       started_at,
+                       summary
+                FROM public.runs
+                WHERE status = ANY(CAST(:statuses AS text[]))
+                  AND (
+                    (scope_type = 'workstream'
+                     AND :has_ws
+                     AND scope_id = ANY(CAST(:ws_ids AS uuid[])))
+                    OR (scope_type = 'report'
+                        AND :has_reports
+                        AND scope_id = ANY(CAST(:report_ids AS uuid[])))
+                    OR (scope_type = 'scenario'
+                        AND :has_scenarios
+                        AND scope_id = ANY(CAST(:scenario_ids AS uuid[])))
+                  )
+                ORDER BY started_at DESC NULLS LAST, id DESC
+                """
+            ),
+            {
+                "statuses": list(_TERMINAL_RUN_STATUSES),
+                "has_ws": bool(workstream_ids),
+                "has_reports": bool(report_ids),
+                "has_scenarios": bool(scenario_ids),
+                # Empty lists bind as '{}' — safe with the has_* guards above.
+                "ws_ids": workstream_ids,
+                "report_ids": report_ids,
+                "scenario_ids": scenario_ids,
+            },
+        ).mappings().all()
+    ]
+
+    def _parent_run_id(summary: Any) -> str:
+        if isinstance(summary, dict):
+            return str(summary.get("parent_run_id") or "").strip()
+        if isinstance(summary, str) and summary.strip().startswith("{"):
+            try:
+                parsed = json.loads(summary)
+                if isinstance(parsed, dict):
+                    return str(parsed.get("parent_run_id") or "").strip()
+            except Exception:
+                return ""
+        return ""
+
+    # Exclude brand-child report runs as independent candidates when scoring
+    # "latest covering": the parent workstream run owns that suite. Standalone
+    # report runs (no parent_run_id) remain candidates.
+    candidates = [
+        r
+        for r in runs
+        if not (
+            str(r.get("scope_type") or "") == "report"
+            and _parent_run_id(r.get("summary"))
+        )
+    ]
+
+    def _pick(sid: str, report_id: str | None, workstream_id: str | None) -> str | None:
+        for r in candidates:
+            st = str(r.get("scope_type") or "")
+            scope = str(r.get("scope_id") or "")
+            if st == "workstream" and workstream_id and scope == workstream_id:
+                return str(r["id"])
+            if st == "report" and report_id and scope == report_id:
+                return str(r["id"])
+            if st == "scenario" and scope == sid:
+                return str(r["id"])
+        return None
+
+    covering_ids: set[str] = set()
+    for s in scenarios:
+        sid = str(s["id"])
+        rid = str(s["report_id"]) if s.get("report_id") is not None else None
+        wid = str(s["workstream_id"]) if s.get("workstream_id") is not None else None
+        cov = _pick(sid, rid, wid)
+        covering_by_scenario[sid] = cov
+        if cov:
+            covering_ids.add(cov)
+
+    # Brand fan-out: child report runs under covering workstream parents
+    # (same expansion as Runs result_counts). Also used for screen navigation.
+    children_by_parent: dict[str, list[str]] = {}
+    child_run_by_parent_report: dict[tuple[str, str], str] = {}
+    if covering_ids:
+        for row in db.execute(
+            text(
+                """
+                SELECT id::text AS id,
+                       scope_id::text AS scope_id,
+                       summary->>'parent_run_id' AS parent_id
+                FROM public.runs
+                WHERE scope_type = 'report'
+                  AND summary->>'parent_run_id' = ANY(CAST(:pids AS text[]))
+                ORDER BY started_at DESC NULLS LAST, id DESC
+                """
+            ),
+            {"pids": list(covering_ids)},
+        ).mappings().all():
+            pid = str(row["parent_id"] or "")
+            cid = str(row["id"] or "")
+            rid = str(row["scope_id"] or "")
+            if not pid or not cid:
+                continue
+            children_by_parent.setdefault(pid, []).append(cid)
+            key = (pid, rid)
+            if rid and key not in child_run_by_parent_report:
+                child_run_by_parent_report[key] = cid
+
+    for cov in covering_ids:
+        kids = children_by_parent.get(cov) or []
+        physical_by_covering[cov] = {cov, *kids} if kids else {cov}
+
+    # Navigation: open the run that produced Dashboard status for this screen.
+    # Prefer the child report run under a brand parent when present.
+    for s in scenarios:
+        rid = str(s["report_id"]) if s.get("report_id") is not None else None
+        if not rid or rid in last_run_by_report:
+            continue
+        cov = covering_by_scenario.get(str(s["id"]))
+        if not cov:
+            continue
+        kids = children_by_parent.get(cov) or []
+        if kids:
+            last_run_by_report[rid] = child_run_by_parent_report.get((cov, rid), cov)
+        else:
+            last_run_by_report[rid] = cov
+
+    # Fallback for reports with no covering run: newest standalone report run.
+    missing_reports = [rid for rid in report_ids if rid not in last_run_by_report]
+    if missing_reports:
+        for r in db.execute(
+            text(
+                """
+                SELECT DISTINCT ON (scope_id) id::text AS id, scope_id::text AS scope_id
+                FROM public.runs
+                WHERE scope_type = 'report'
+                  AND scope_id = ANY(CAST(:rids AS uuid[]))
+                  AND (
+                    summary IS NULL
+                    OR COALESCE(summary->>'parent_run_id', '') = ''
+                  )
+                ORDER BY scope_id, started_at DESC NULLS LAST, id DESC
+                """
+            ),
+            {"rids": missing_reports},
+        ).mappings().all():
+            if r["scope_id"]:
+                last_run_by_report[str(r["scope_id"])] = str(r["id"])
+
+    return covering_by_scenario, physical_by_covering, last_run_by_report
 
 
 def build_summary(
@@ -100,21 +294,52 @@ def build_summary(
     ids = [str(s["id"]) for s in scenarios]
     latest_by_scenario: dict[str, list[dict[str, Any]]] = {i: [] for i in ids}
     matrix_by_scenario: dict[str, list[dict[str, Any]]] = {i: [] for i in ids}
+    covering_by_scenario, physical_by_covering, last_run_by_report = _resolve_covering_runs(
+        db, scenarios
+    )
 
     if ids:
-        # No row cap on test_results. Latest-per-(scenario_id, combo) uses the
-        # exact comboKey from latestTestResults.ts via DISTINCT ON semantics in
-        # Python (filterSignature cannot be expressed in SQL without drift).
-        res_sql = """
-            SELECT
-              tr.id, tr.scenario_id, tr.run_id, tr.status, tr.criticality,
-              tr.severity, tr.analysis, tr.expected, tr.actual, tr.diff, tr.created_at
-            FROM public.test_results tr
-            WHERE tr.scenario_id = ANY(CAST(:ids AS uuid[]))
-            ORDER BY tr.created_at DESC, tr.id ASC
-        """
-        raw_results = [dict(r) for r in db.execute(text(res_sql), {"ids": ids}).mappings().all()]
-        latest_by_scenario = distinct_latest_per_combo(raw_results)
+        physical_ids: set[str] = set()
+        for cov in covering_by_scenario.values():
+            if not cov:
+                continue
+            physical_ids |= physical_by_covering.get(cov) or {cov}
+
+        raw_results: list[dict[str, Any]] = []
+        if physical_ids:
+            # Only results from each scenario's latest covering run (+ brand children).
+            res_sql = """
+                SELECT
+                  tr.id, tr.scenario_id, tr.run_id, tr.status, tr.criticality,
+                  tr.severity, tr.analysis, tr.expected, tr.actual, tr.diff, tr.created_at
+                FROM public.test_results tr
+                WHERE tr.scenario_id = ANY(CAST(:ids AS uuid[]))
+                  AND tr.run_id = ANY(CAST(:run_ids AS uuid[]))
+                ORDER BY tr.created_at DESC, tr.id ASC
+            """
+            raw_results = [
+                dict(r)
+                for r in db.execute(
+                    text(res_sql),
+                    {"ids": ids, "run_ids": list(physical_ids)},
+                ).mappings().all()
+            ]
+
+        # Drop rows that belong to a physical run that is not this scenario's covering suite.
+        allowed_physical_by_scenario: dict[str, set[str]] = {}
+        for sid, cov in covering_by_scenario.items():
+            if not cov:
+                allowed_physical_by_scenario[sid] = set()
+            else:
+                allowed_physical_by_scenario[sid] = physical_by_covering.get(cov) or {cov}
+
+        scoped_results = [
+            r
+            for r in raw_results
+            if str(r.get("run_id") or "")
+            in allowed_physical_by_scenario.get(str(r.get("scenario_id") or ""), set())
+        ]
+        latest_by_scenario = distinct_latest_per_combo(scoped_results)
         for i in ids:
             latest_by_scenario.setdefault(i, [])
 
@@ -244,18 +469,6 @@ def build_summary(
             cur["fail"] += 1
         ws_map[wid] = cur
     workstreams = sorted(ws_map.values(), key=lambda w: (-w["fail"], w["name"] or ""))
-
-    last_run_sql = """
-        SELECT DISTINCT ON (scope_id) id, scope_id
-        FROM public.runs
-        WHERE scope_type = 'report'
-        ORDER BY scope_id, started_at DESC NULLS LAST
-    """
-    last_run_by_report = {
-        str(r["scope_id"]): str(r["id"])
-        for r in db.execute(text(last_run_sql)).mappings().all()
-        if r["scope_id"] is not None
-    }
 
     return {
         "counts": counts,

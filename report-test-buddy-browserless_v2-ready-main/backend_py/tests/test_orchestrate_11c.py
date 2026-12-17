@@ -271,18 +271,19 @@ def test_finalize_pass_fail_rollup(database_url):
     eng.dispose()
     db = get_session_factory()()
     try:
-        assert finalize_run(db, str(run)) == "failed"
+        # All scenarios executed — KPI fails stay in counts; lifecycle is completed.
+        assert finalize_run(db, str(run)) == "completed"
         db.commit()
         status = db.execute(
             text("SELECT status, summary FROM public.runs WHERE id = CAST(:id AS uuid)"),
             {"id": str(run)},
         ).mappings().one()
-        assert status["status"] == "failed"
+        assert status["status"] == "completed"
         summary = _j(status["summary"])
         assert summary["pass"] == 2
         assert summary["fail"] == 1
         # Idempotent
-        assert finalize_run(db, str(run)) == "failed"
+        assert finalize_run(db, str(run)) == "completed"
     finally:
         db.close()
 

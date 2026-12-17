@@ -34,6 +34,28 @@ describe("consistent run presentation", () => {
     expect(presentedRunStatus({ ...run, summary: { ...run.summary, reports: { report: { status: "error" } } } }, counts)).toBe("failed");
     expect(presentedRunStatus({ ...run, summary: { error: "Failed to save" } }, counts)).toBe("failed");
   });
+  it("shows completed when child reports only have comparison_failed", () => {
+    const counts = { pass: 29, fail: 2, pending: 0, total: 31 };
+    expect(
+      presentedRunStatus(
+        {
+          status: "failed",
+          summary: {
+            pass: 29,
+            fail: 2,
+            total: 31,
+            reports: {
+              a: { status: "error", error: "comparison_failed", pass: 3, fail: 1 },
+              b: { status: "done", error: null, pass: 5, fail: 0 },
+            },
+          },
+        },
+        counts,
+      ),
+    ).toBe("completed");
+    expect(matchesRunOutcome({ status: "failed", summary: { reports: { a: { status: "error", error: "comparison_failed" } } } }, counts, "fail")).toBe(true);
+    expect(matchesRunOutcome({ status: "failed", summary: { reports: { a: { status: "error", error: "comparison_failed" } } } }, counts, "pass")).toBe(false);
+  });
   it("preserves running and cancelled states even with failed results", () => {
     const counts = { pass: 0, fail: 1, pending: 0, total: 1 };
     expect(presentedRunStatus({ status: "running" }, counts)).toBe("running");

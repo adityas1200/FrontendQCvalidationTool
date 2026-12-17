@@ -55,6 +55,11 @@ export function countRunCases(results: Array<{ scenario_id?: string | null; deri
   };
 }
 
+/** Child-report errors that are KPI outcomes, not infra / incomplete execution. */
+function isComparisonOnlyReportError(report: any): boolean {
+  return String(report?.error || "") === "comparison_failed";
+}
+
 /**
  * Lifecycle badge for a finished run.
  * Comparison fails stay in check counts; "failed" is reserved for infra /
@@ -63,12 +68,17 @@ export function countRunCases(results: Array<{ scenario_id?: string | null; deri
 export function presentedRunStatus(run: { status?: string | null; summary?: any }, counts: ReturnType<typeof countRunCases>) {
   if (run.status !== "completed" && run.status !== "failed") return run.status;
   const summary = run.summary || {};
-  const executionFailed = summary.error || Number(summary.failed_reports) > 0 ||
-    Object.values(summary.reports || {}).some((report: any) => report?.status === "error");
+  const summaryError = String(summary.error || "").trim();
+  const executionFailed =
+    (summaryError && summaryError !== "comparison_failed") ||
+    Number(summary.failed_reports) > 0 ||
+    Object.values(summary.reports || {}).some(
+      (report: any) => report?.status === "error" && !isComparisonOnlyReportError(report),
+    );
   if (executionFailed) return "failed";
   if (!counts.total) return run.status;
   if (counts.pending) return "pending";
-  // Execution finished — pass/fail of checks does not change the lifecycle badge.
+  // All scenarios executed — pass/fail of checks does not change the lifecycle badge.
   return "completed";
 }
 

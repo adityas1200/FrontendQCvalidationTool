@@ -187,3 +187,170 @@ export function latestScenarioStatus(
     derived[0]?.status || "pending",
   );
 }
+
+export type ScenarioCoveringScope = {
+  id: string;
+  report_id?: string | null;
+  workstream_id?: string | null;
+};
+
+type CoveringRunRow = {
+  id: string;
+  scope_type: string | null;
+  scope_id: string | null;
+  started_at?: string | null;
+  summary?: { parent_run_id?: string } | null;
+};
+
+/** Newest completed/failed covering run id per scenario (workstream > report > scenario). */
+export function pickCoveringRunId(
+  scenario: ScenarioCoveringScope,
+  candidatesNewestFirst: CoveringRunRow[],
+): string | null {
+  const sid = String(scenario.id || "");
+  const rid = scenario.report_id ? String(scenario.report_id) : null;
+  const wid = scenario.workstream_id ? String(scenario.workstream_id) : null;
+  for (const r of candidatesNewestFirst) {
+    const st = String(r.scope_type || "");
+    const scope = String(r.scope_id || "");
+    if (st === "workstream" && wid && scope === wid) return String(r.id);
+    if (st === "report" && rid && scope === rid) return String(r.id);
+    if (st === "scenario" && scope === sid) return String(r.id);
+  }
+  return null;
+}
+
+/**
+ * Dashboard parity with Python: status from the latest covering run only
+ * (not unbounded test_results history). Brand parents expand to child report runs.
+ */
+export async function fetchCoveringRunResultsByScenarios(
+  scenarios: ScenarioCoveringScope[],
+  columns: string,
+): Promise<{
+  resultsByScenario: Map<string, any[]>;
+  lastRunByReport: Record<string, string>;
+}> {
+  const resultsByScenario = new Map<string, any[]>();
+  const lastRunByReport: Record<string, string> = {};
+  if (!scenarios.length) return { resultsByScenario, lastRunByReport };
+
+  const scenarioIds = scenarios.map((s) => s.id).filter(Boolean);
+  const reportIds = [...new Set(scenarios.map((s) => s.report_id).filter(Boolean))] as string[];
+  const workstreamIds = [...new Set(scenarios.map((s) => s.workstream_id).filter(Boolean))] as string[];
+
+  const fetchScoped = async (scopeType: string, scopeIds: string[]) => {
+    if (!scopeIds.length) return [] as CoveringRunRow[];
+    const { data, error } = await supabase
+      .from("runs")
+      .select("id, scope_type, scope_id, started_at, status, summary")
+      .eq("scope_type", scopeType)
+      .in("scope_id", scopeIds)
+      .in("status", ["completed", "failed"])
+      .order("started_at", { ascending: false })
+      .limit(2000);
+    if (error) throw new Error(`Could not load covering runs: ${error.message}`);
+    return (data || []) as CoveringRunRow[];
+  };
+
+  const [wsRuns, reportRuns, scenarioRuns] = await Promise.all([
+    fetchScoped("workstream", workstreamIds),
+    fetchScoped("report", reportIds),
+    fetchScoped("scenario", scenarioIds),
+  ]);
+
+  const candidates = [...wsRuns, ...reportRuns, ...scenarioRuns]
+    .filter((r) => !(r.scope_type === "report" && r.summary?.parent_run_id))
+    .sort(
+      (a, b) =>
+        String(b.started_at || "").localeCompare(String(a.started_at || "")) ||
+        String(b.id).localeCompare(String(a.id)),
+    );
+
+  const coveringByScenario = new Map<string, string | null>();
+  const coveringIds = new Set<string>();
+  for (const s of scenarios) {
+    const cov = pickCoveringRunId(s, candidates);
+    coveringByScenario.set(s.id, cov);
+    if (cov) coveringIds.add(cov);
+  }
+
+  const childrenByParent = new Map<string, string[]>();
+  const childByParentReport = new Map<string, string>();
+  if (coveringIds.size) {
+    const { data: childRows, error } = await supabase
+      .from("runs")
+      .select("id, scope_id, started_at, summary")
+      .eq("scope_type", "report")
+      .order("started_at", { ascending: false })
+      .limit(2000);
+    if (error) throw new Error(`Could not load child runs: ${error.message}`);
+    for (const row of childRows || []) {
+      const parent = String((row as any).summary?.parent_run_id || "");
+      if (!parent || !coveringIds.has(parent)) continue;
+      const cid = String((row as any).id);
+      const rid = String((row as any).scope_id || "");
+      const list = childrenByParent.get(parent) || [];
+      list.push(cid);
+      childrenByParent.set(parent, list);
+      const key = `${parent}:${rid}`;
+      if (rid && !childByParentReport.has(key)) childByParentReport.set(key, cid);
+    }
+  }
+
+  const physicalByCovering = new Map<string, Set<string>>();
+  for (const cov of coveringIds) {
+    const kids = childrenByParent.get(cov) || [];
+    physicalByCovering.set(cov, new Set(kids.length ? [cov, ...kids] : [cov]));
+  }
+
+  for (const s of scenarios) {
+    const rid = s.report_id ? String(s.report_id) : "";
+    if (!rid || lastRunByReport[rid]) continue;
+    const cov = coveringByScenario.get(s.id);
+    if (!cov) continue;
+    const kids = childrenByParent.get(cov) || [];
+    lastRunByReport[rid] = kids.length
+      ? childByParentReport.get(`${cov}:${rid}`) || cov
+      : cov;
+  }
+
+  for (const rid of reportIds) {
+    if (lastRunByReport[rid]) continue;
+    const standalone = reportRuns.find(
+      (r) => String(r.scope_id) === rid && !r.summary?.parent_run_id,
+    );
+    if (standalone) lastRunByReport[rid] = String(standalone.id);
+  }
+
+  const allowedPhysicalByScenario = new Map<string, Set<string>>();
+  for (const [sid, cov] of coveringByScenario) {
+    allowedPhysicalByScenario.set(
+      sid,
+      cov ? physicalByCovering.get(cov) || new Set([cov]) : new Set(),
+    );
+  }
+
+  const allRows = await fetchAllResultsNewestFirst(scenarioIds, columns);
+  const byScenario = new Map<string, any[]>();
+  for (const r of allRows) {
+    const sid = String((r as any).scenario_id || "");
+    const runId = String((r as any).run_id || "");
+    if (!sid || !allowedPhysicalByScenario.get(sid)?.has(runId)) continue;
+    const list = byScenario.get(sid);
+    if (list) list.push(r);
+    else byScenario.set(sid, [r]);
+  }
+
+  for (const sid of scenarioIds) {
+    const rows = byScenario.get(sid) || [];
+    const newestPerCombo = new Map<string, any>();
+    for (const r of rows) {
+      const key = comboKey(r);
+      if (!newestPerCombo.has(key)) newestPerCombo.set(key, r);
+    }
+    resultsByScenario.set(sid, Array.from(newestPerCombo.values()));
+  }
+
+  return { resultsByScenario, lastRunByReport };
+}

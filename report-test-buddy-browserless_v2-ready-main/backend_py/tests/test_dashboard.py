@@ -258,3 +258,132 @@ def test_explain_note(database_url, capsys):
     assert "test_results" in plan.lower() or "Seq Scan" in plan or "Index" in plan
     # Printed for the implementation report (no indexes added).
     print("\n=== EXPLAIN test_results (seeded, no new indexes) ===\n" + plan)
+
+
+def test_dashboard_uses_latest_covering_workstream_run(app_client, database_url):
+    """Older report fails must not stick after a newer brand (workstream) suite."""
+    eng = _sa(database_url)
+    with eng.begin() as conn:
+        ws = conn.execute(
+            text(
+                "INSERT INTO public.workstreams (id, name) VALUES (gen_random_uuid(), 'Kerendia Cover') RETURNING id"
+            )
+        ).scalar_one()
+        report = conn.execute(
+            text(
+                """
+                INSERT INTO public.reports (id, name, url, workstream_id)
+                VALUES (gen_random_uuid(), 'Screen A', 'https://example.invalid/a', :ws)
+                RETURNING id
+                """
+            ),
+            {"ws": str(ws)},
+        ).scalar_one()
+        scenarios = []
+        for i in range(4):
+            sid = conn.execute(
+                text(
+                    """
+                    INSERT INTO public.scenarios (id, report_id, title, criticality, deferred)
+                    VALUES (gen_random_uuid(), :rid, :title, 'medium', false)
+                    RETURNING id
+                    """
+                ),
+                {"rid": str(report), "title": f"Case {i+1}"},
+            ).scalar_one()
+            scenarios.append(str(sid))
+
+        old_run = conn.execute(
+            text(
+                """
+                INSERT INTO public.runs (id, scope_type, scope_id, status, started_at)
+                VALUES (
+                  gen_random_uuid(), 'report', :rid, 'completed',
+                  now() - interval '2 days'
+                )
+                RETURNING id
+                """
+            ),
+            {"rid": str(report)},
+        ).scalar_one()
+        # Historical: 1 pass / 3 fail — must NOT drive Dashboard after the brand run.
+        for i, sid in enumerate(scenarios):
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO public.test_results
+                      (id, run_id, scenario_id, status, expected, actual, created_at)
+                    VALUES
+                      (gen_random_uuid(), :run, :sid, :st, '{}'::jsonb, '{}'::jsonb,
+                       now() - interval '2 days')
+                    """
+                ),
+                {
+                    "run": str(old_run),
+                    "sid": sid,
+                    "st": "pass" if i == 0 else "fail",
+                },
+            )
+
+        parent = conn.execute(
+            text(
+                """
+                INSERT INTO public.runs (id, scope_type, scope_id, status, started_at, summary)
+                VALUES (
+                  gen_random_uuid(), 'workstream', :ws, 'completed',
+                  now() - interval '1 hour', '{}'::jsonb
+                )
+                RETURNING id
+                """
+            ),
+            {"ws": str(ws)},
+        ).scalar_one()
+        child = conn.execute(
+            text(
+                """
+                INSERT INTO public.runs (id, scope_type, scope_id, status, started_at, summary)
+                VALUES (
+                  gen_random_uuid(), 'report', :rid, 'completed',
+                  now() - interval '1 hour',
+                  CAST(:summary AS jsonb)
+                )
+                RETURNING id
+                """
+            ),
+            {
+                "rid": str(report),
+                "summary": json.dumps({"parent_run_id": str(parent)}),
+            },
+        ).scalar_one()
+        # Latest covering brand suite: 3 pass / 1 fail.
+        for i, sid in enumerate(scenarios):
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO public.test_results
+                      (id, run_id, scenario_id, status, expected, actual, created_at)
+                    VALUES
+                      (gen_random_uuid(), :run, :sid, :st, '{}'::jsonb, '{}'::jsonb, now())
+                    """
+                ),
+                {
+                    "run": str(child),
+                    "sid": sid,
+                    "st": "fail" if i == 3 else "pass",
+                },
+            )
+        ws_id = str(ws)
+        report_id = str(report)
+        child_id = str(child)
+    eng.dispose()
+
+    _login(app_client, database_url, email="cover-dash@example.com")
+    body = app_client.get(f"/api/v1/dashboard/summary?workstream_id={ws_id}").json()
+    assert body["counts"]["passed"] == 3
+    assert body["counts"]["failed"] == 1
+    assert body["counts"]["scenarios"] == 4
+    ws_row = next(w for w in body["workstreams"] if str(w["id"]) == ws_id)
+    assert ws_row["pass"] == 3
+    assert ws_row["fail"] == 1
+    # Screen click should open the child report run under the brand parent.
+    assert body["last_run_by_report"].get(report_id) == child_id

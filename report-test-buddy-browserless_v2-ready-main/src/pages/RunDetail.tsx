@@ -14,12 +14,13 @@ import { StatusChip } from "@/components/StatusChip";
 import { RunTimingCard } from "@/components/RunTimingCard";
 import { countRunCases, deriveRunResults, presentedRunStatus } from "@/lib/runPresentation";
 import { Button } from "@/components/ui/button";
-import { XCircle, Trash2 } from "lucide-react";
+import { Download, XCircle, Trash2 } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
 import { fetchRunAssertionSpecs, fetchRunAssertionSpecsForRun, fetchRunTestResults } from "@/lib/runTestResults";
 import { SCENARIO_SCRIPT_STALE_MS } from "@/lib/scenarioScriptQuery";
 import { effectiveRunBounds } from "@/lib/runTiming";
 import { runningScopePlaceholders } from "@/lib/runScopePlaceholders";
+import { exportRunToExcel, isRunExportable } from "@/lib/exportRunExcel";
 
 function formatRunDuration(startedAt?: string | null, finishedAt?: string | null) {
   if (!startedAt) return "—";
@@ -258,6 +259,10 @@ export default function RunDetail() {
   // inside each case card but do not inflate the run counters.
   const displayedCounts = counts;
   const displayedRunStatus = run ? presentedRunStatus(run, counts) : undefined;
+  const canExportExcel =
+    isRunExportable(run) &&
+    assertionSpecsReady &&
+    (withDerivedStatus || []).some((r: any) => r.scenario_id);
   const durationBounds = useMemo(
     () => effectiveRunBounds(run as any, results || []),
     [run, results],
@@ -293,6 +298,47 @@ export default function RunDetail() {
             </div>
           </div>
           <div className="flex items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={!canExportExcel}
+              title={
+                isRunning
+                  ? "Export is available after the run completes"
+                  : !isRunExportable(run)
+                  ? "Export is available when the run has completed"
+                  : !assertionSpecsReady
+                  ? "Loading result details…"
+                  : !(withDerivedStatus || []).some((r: any) => r.scenario_id)
+                  ? "No scenario results to export"
+                  : "Download run results as Excel (one sheet per scenario)"
+              }
+              onClick={() => {
+                try {
+                  // Export unfiltered run results so the workbook matches the full run.
+                  const realResults = (withDerivedStatus || []).filter(
+                    (r: any) => r.scenario_id && !String(r.id || "").startsWith("pending-"),
+                  );
+                  const { scenarioCount } = exportRunToExcel({
+                    runId: id,
+                    results: realResults,
+                    assertionSpecs,
+                  });
+                  toast({
+                    title: "Excel exported",
+                    description: `${scenarioCount} scenario sheet${scenarioCount === 1 ? "" : "s"}`,
+                  });
+                } catch (err: unknown) {
+                  toast({
+                    title: "Export failed",
+                    description: (err as Error)?.message || "Failed",
+                    variant: "destructive",
+                  });
+                }
+              }}
+            >
+              <Download className="h-4 w-4 mr-1" /> Export Excel
+            </Button>
             {isRunning ? (
               <Button
                 variant="outline"

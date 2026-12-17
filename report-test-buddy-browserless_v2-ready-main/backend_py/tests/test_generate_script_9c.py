@@ -1041,8 +1041,8 @@ def test_c2_job_hard_cap_writes_browserless_timeout_row(app_client, database_url
     rows, run_status, summary = _rows_and_run(database_url, run_id)
     _assert_unexecuted(rows, status="browserless_timeout", error="job_hard_cap",
                        category="browserless_timeout")
-    # Deno L2941/L2952: non-pass/non-pending → fail.
-    assert summary["fail"] == 1 and run_status == "failed"
+    # Scenario executed (timeout result row) — fail count preserved; lifecycle completed.
+    assert summary["fail"] == 1 and run_status == "completed"
 
 
 def test_c2_reaped_child_writes_row_outside_handler(app_client, database_url, monkeypatch):

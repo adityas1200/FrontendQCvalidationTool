@@ -4,6 +4,7 @@ import {
   loneChildSatisfiesComboLabel,
   overallStatusFromComboPairs,
   pairCombosWithResults,
+  pickCoveringRunId,
 } from "./latestTestResults";
 
 describe("pairCombosWithResults", () => {
@@ -145,5 +146,27 @@ describe("pairCombosWithResults", () => {
     );
 
     expect(paired[0].result?.id).toBe("today");
+  });
+});
+
+describe("pickCoveringRunId", () => {
+  it("prefers the newest workstream run over an older report run", () => {
+    const cov = pickCoveringRunId(
+      { id: "s1", report_id: "r1", workstream_id: "w1" },
+      [
+        { id: "brand", scope_type: "workstream", scope_id: "w1", started_at: "2026-12-16T17:00:00Z" },
+        { id: "old-report", scope_type: "report", scope_id: "r1", started_at: "2026-12-01T12:00:00Z" },
+      ],
+    );
+    expect(cov).toBe("brand");
+  });
+
+  it("uses a standalone report run when no workstream suite exists", () => {
+    expect(
+      pickCoveringRunId(
+        { id: "s1", report_id: "r1", workstream_id: "w1" },
+        [{ id: "rep", scope_type: "report", scope_id: "r1", started_at: "2026-12-01T12:00:00Z" }],
+      ),
+    ).toBe("rep");
   });
 });
