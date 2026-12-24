@@ -54,11 +54,22 @@ export function normKpiKey(k: string) {
 }
 
 /** Filter-matrix / combo labels mistaken for KPI names (e.g. "Total | Total | All | Latest Week"). */
+/**
+ * Filter-combination label used as a map key — never a KPI name.
+ * Keep IDENTICAL to backend looks_like_combo_label
+ * (backend_py/src/rtb_backend/browserless/kpis.py); shared parity cases live in
+ * src/lib/combo-label-cases.json and are tested on both sides.
+ */
 export function looksLikeFilterLabelKpi(k: string) {
   const raw = String(k || "").trim();
   if (!raw) return false;
-  if ((raw.match(/ \| /g) || []).length >= 2) return true;
-  if (/ \/ /.test(raw)) return true;
+  if (/^combo[_ ]?\d+/i.test(raw) || /^filter #\d+/i.test(raw)) return true;
+  // Slash-joined labels with any spacing ("AA - East  / Total", "Total/Total/…/Total"):
+  // a slash with whitespace on either side, or 2+ slashes unless the key is date-only.
+  if (/\s\/|\/\s/.test(raw)) return true;
+  if ((raw.match(/\//g) || []).length >= 2 && !/^[\d\s/.-]+$/.test(raw)) return true;
+  // Pipe-joined filter chips, any spacing.
+  if ((raw.match(/\|/g) || []).length >= 2) return true;
   // Multi-segment filter paths from trend scripts (": Total : Prostate : …").
   if ((raw.match(/:\s*/g) || []).length >= 3) return true;
   return /:\s/.test(raw) && /(area|region|territory|time\s*bucket|filter)/i.test(raw);
@@ -95,10 +106,18 @@ function isPlainObjectNest(v: unknown): boolean {
   return !!v && typeof v === "object" && !Array.isArray(v) && !isStoredTableValue(v);
 }
 
+/** Template combo row (requested_filters / filter_verification / …) — mirrors backend is_combo_row. */
+const COMBO_ROW_MARKERS = ["requested_filters", "filter_verification", "filters_applied", "combo_id"];
+export function isComboRow(v: unknown): boolean {
+  return isPlainObjectNest(v) && COMBO_ROW_MARKERS.some((m) => m in (v as Record<string, unknown>));
+}
+
 function isNestedComboOrResultMapKey(k: string, v: unknown): boolean {
   if (normKpiKey(k) === "resultsbyid") return true;
   if (looksLikeFilterLabelKpi(k) && isPlainObjectNest(v)) return true;
   if (!isPlainObjectNest(v)) return false;
+  // A combo row under any key format (e.g. template default label "0").
+  if (isComboRow(v)) return true;
   // Reference extracts with no filter combo often land under the literal key "null".
   if (k === "null" || k === "undefined") return true;
   // Combo labels from filter matrix (e.g. "Area: AA - East Region: Total …").

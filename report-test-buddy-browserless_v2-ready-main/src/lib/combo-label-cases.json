@@ -1,0 +1,31 @@
+{
+  "_comment": "Shared parity cases for looksLikeFilterLabelKpi (src/lib/kpi-values.ts) and looks_like_combo_label (backend_py/src/rtb_backend/browserless/kpis.py). Both test suites read this file; keep the two implementations identical.",
+  "label": [
+    "AA - East / Total",
+    "AA - East  / Total",
+    "AA - East /Total/Total/QTD/All/Total",
+    "Total/Total/Total/QTD/All/Total",
+    "Total / Total / Total / QTD / All / Total",
+    "Total | Total | All | Latest Week | Total",
+    "Total|Total|All",
+    ": Total : Prostate : Xofigo : Total : YTD",
+    "Area: AA - East Region: Total",
+    "combo_1",
+    "Combo 2",
+    "Filter #3"
+  ],
+  "kpi": [
+    "Blink TRx",
+    "Samples Dropped",
+    "Total HCP Calls",
+    "Paid Rate %",
+    "Calls/HCP",
+    "TRx | NBRx",
+    "12/20/2026",
+    "Refresh Date",
+    "Segment Summary Graph",
+    "Performance Trend Grid Data",
+    "next_combo_start",
+    "Weekly"
+  ]
+}

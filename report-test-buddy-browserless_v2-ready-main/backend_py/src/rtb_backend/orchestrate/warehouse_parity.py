@@ -358,6 +358,73 @@ def lookup_configured_kpi_value(
     return find_named(values, name)
 
 
+# Python-only (not in Deno): a configured name like "Segment Summary Graph" may be
+# emitted by the script as "Segment Summary". Strip ONE trailing suffix and accept
+# the result only when exactly one top-level key matches. No other fuzzy matching.
+_KPI_LABEL_SUFFIX_RE = re.compile(
+    r"\s*(?:grid\s*data|grid|graph|table)\s*$", re.IGNORECASE
+)
+KPI_NOT_FOUND = "kpi_not_found"
+KPI_EMPTY_OR_NOT_FOUND = "kpi_empty_or_not_found"
+_KPI_KEYS_CAP = 20
+
+
+def kpi_suffix_candidate(values: Mapping[str, Any] | None, name: str) -> str | None:
+    """Top-level key matching ``name`` minus ONE trailing Grid Data/Grid/Graph/Table, iff unique."""
+    if not isinstance(values, Mapping) or not name:
+        return None
+    stripped = _KPI_LABEL_SUFFIX_RE.sub("", str(name))
+    if stripped == str(name) or not norm_kpi_key(stripped):
+        return None
+    want = norm_kpi_key(stripped)
+    hits = [
+        k
+        for k in values.keys()
+        if isinstance(k, str) and not _is_noise(k) and norm_kpi_key(k) == want
+    ]
+    return hits[0] if len(hits) == 1 else None
+
+
+def resolve_configured_kpi(
+    values: Mapping[str, Any] | None, name: str, aliases: Mapping[str, str] | None
+) -> tuple[Any, str | None]:
+    """(value, suffix_key). Exact/alias lookup first (unchanged behaviour); the
+    suffix rule runs only when that misses. ``suffix_key`` is set only when the
+    suffix rule produced the match. Returns (MISSING, None) when not found."""
+    found = lookup_configured_kpi_value(values, name, aliases)
+    if found is not MISSING:
+        return found, None
+    key = kpi_suffix_candidate(values, name)
+    if key is None:
+        return MISSING, None
+    return _unwrap(values[key]), key  # type: ignore[index]
+
+
+def kpi_returned_keys(values: Mapping[str, Any] | None) -> list[str]:
+    """Key names only (never values), noise removed, capped for error messages."""
+    if not isinstance(values, Mapping):
+        return []
+    keys = [str(k) for k in values.keys() if isinstance(k, str) and not _is_noise(k)]
+    return keys[:_KPI_KEYS_CAP]
+
+
+def kpi_not_found_error(missing: Sequence[str], keys: Sequence[str], *, side: str) -> str:
+    """``kpi_not_found: configured 'X', 'Y'; <side> returned keys [a, b]``."""
+    return _kpi_error(KPI_NOT_FOUND, missing, keys, side=side)
+
+
+def kpi_empty_error(empty: Sequence[str], keys: Sequence[str], *, side: str) -> str:
+    """``kpi_empty_or_not_found: configured 'X'; <side> returned keys [a, b]`` —
+    the configured KPI resolved to null (or blank) with no other error on that side."""
+    return _kpi_error(KPI_EMPTY_OR_NOT_FOUND, empty, keys, side=side)
+
+
+def _kpi_error(code: str, labels: Sequence[str], keys: Sequence[str], *, side: str) -> str:
+    names = ", ".join(f"'{m}'" for m in labels)
+    shown = list(keys)[:_KPI_KEYS_CAP]
+    return f"{code}: configured {names}; {side} returned keys [{', '.join(shown)}]"
+
+
 # --- index.ts:1483-1527 comparison KPI labels / aliases ------------------------------
 
 
@@ -413,8 +480,13 @@ def project_actual_for_comparison(
     comparison_labels: Sequence[str],
     scraped: Mapping[str, Any],
     aliases: Mapping[str, str] | None,
+    missing_out: list[str] | None = None,
 ) -> dict[str, Any]:
     """Port Deno agent-orchestrate actualMap projection (index.ts:2377–2677).
+
+    Python-only: a configured label that misses exact/alias lookup may resolve via
+    ``resolve_configured_kpi``'s single-candidate suffix rule. Configured labels that
+    still cannot be found are appended to ``missing_out`` (when given).
 
     ``pickComboKpis`` may retain incidental scraped values. Deno never persists those
     directly for a configured case: it creates a fresh ``actualMap`` by iterating
@@ -430,10 +502,12 @@ def project_actual_for_comparison(
     labels = list(comparison_labels) if comparison_labels else list(scraped.keys())
     actual: dict[str, Any] = {}
     for label in labels:
-        raw = lookup_configured_kpi_value(scraped, label, aliases)
+        raw, _ = resolve_configured_kpi(scraped, label, aliases)
         if raw is MISSING:
             # JS lookupConfiguredKpiValue -> undefined; Deno toNum(undefined) -> null.
             actual[label] = None
+            if missing_out is not None and comparison_labels:
+                missing_out.append(label)
         elif is_structured_val(raw):
             actual[label] = raw
         elif is_identifier_kpi(label):
@@ -453,6 +527,33 @@ def project_actual_for_comparison(
     return actual
 
 
+def project_expected_for_comparison(
+    *,
+    comparison_labels: Sequence[str],
+    expected: Mapping[str, Any],
+    aliases: Mapping[str, str] | None,
+    missing_out: list[str] | None = None,
+) -> dict[str, Any]:
+    """Python-only (reference_match): project the EXPECTED side onto the configured
+    KPI labels exactly like ``project_actual_for_comparison`` projects actual.
+
+    Only configured labels (plus trend keys) are stored, so script bookkeeping such
+    as ``next_combo_start``, ``browser`` or ``timings`` never lands in
+    ``expected.values``. Labels resolve via alias / exact / single-candidate suffix
+    rule; unresolved labels are stored as ``None`` and appended to ``missing_out``.
+    No configured labels → the raw map is returned unchanged (Deno parity: Deno
+    stores the reference side under raw keys).
+    """
+    if not comparison_labels:
+        return dict(expected or {})
+    return project_actual_for_comparison(
+        comparison_labels=comparison_labels,
+        scraped=expected or {},
+        aliases=aliases,
+        missing_out=missing_out,
+    )
+
+
 def map_sql_to_expected(
     *,
     comparison_labels: Sequence[str],
@@ -461,7 +562,10 @@ def map_sql_to_expected(
     columns: Sequence[str],
     rows: Sequence[Mapping[str, Any]],
     scalar: Any,
+    missing_out: list[str] | None = None,
 ) -> dict[str, Any]:
+    """``missing_out`` (Python-only) collects configured labels with no matching SQL
+    column and no scalar — not labels whose column exists but returned zero rows."""
     expected: dict[str, Any] = {}
     col_norms = [(c, norm_kpi_key(c)) for c in columns]
 
@@ -506,4 +610,6 @@ def map_sql_to_expected(
             expected[lbl] = _shape(scalar, lbl)
         else:
             expected[lbl] = None
+            if missing_out is not None and comparison_labels and col is None and columns:
+                missing_out.append(lbl)
     return expected

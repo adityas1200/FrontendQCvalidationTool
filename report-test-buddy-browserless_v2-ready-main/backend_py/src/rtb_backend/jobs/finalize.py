@@ -458,12 +458,42 @@ def finalize_run(db: Session, run_id: str | UUID | None) -> str | None:
     return final
 
 
+# Run statuses that end a run. Anything else (queued / pending / running / …) on a
+# workstream child report run means the parent is still in progress.
+TERMINAL_RUN_STATUSES = ("completed", "failed", "cancelled", "canceled")
+
+
+def is_sweepable(row: Any) -> bool:
+    """Pure orphan decision for one candidate (already has no active jobs).
+
+    A workstream parent owns no jobs after expansion, so "no active jobs" alone is
+    not orphan evidence: skip it while any child report run is non-terminal.
+    """
+    if str(row.get("scope_type") or "") == "workstream":
+        return int(row.get("active_children") or 0) == 0
+    return True
+
+
 def sweep_orphan_running_runs(db: Session, *, limit: int = 100) -> int:
-    """Finalize runs still ``running`` with no active child jobs (P5 orphan sweep)."""
+    """Finalize runs still ``running`` with no active child jobs (P5 orphan sweep).
+
+    Workstream parents with non-terminal child report runs are not orphans (they
+    finalize via ``_bump_workstream_parent``); they are swept only once no child
+    job and no non-terminal child run remains.
+    """
     rows = db.execute(
         text(
             """
-            SELECT r.id::text AS id
+            SELECT r.id::text AS id,
+                   r.scope_type,
+                   (
+                     SELECT count(*)::int FROM public.runs c
+                     WHERE r.scope_type = 'workstream'
+                       AND c.scope_type = 'report'
+                       AND c.summary->>'parent_run_id' = r.id::text
+                       AND c.status IS NOT NULL
+                       AND c.status <> ALL(CAST(:term AS text[]))
+                   ) AS active_children
             FROM public.runs r
             WHERE r.status = 'running'
               AND NOT EXISTS (
@@ -475,10 +505,12 @@ def sweep_orphan_running_runs(db: Session, *, limit: int = 100) -> int:
             LIMIT :lim
             """
         ),
-        {"st": list(_ACTIVE_JOB), "lim": limit},
+        {"st": list(_ACTIVE_JOB), "term": list(TERMINAL_RUN_STATUSES), "lim": limit},
     ).mappings().all()
     n = 0
     for row in rows:
+        if not is_sweepable(row):
+            continue
         finalize_run(db, row["id"])
         n += 1
     if n:

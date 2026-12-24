@@ -3,11 +3,24 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 
 def _normal(value: Any) -> str:
     return " ".join(str(value or "").strip().split()).lower()
+
+
+_SEP_RE = re.compile(r"\s*[/|]\s*")
+
+
+def normal_combo_label(value: Any) -> str:
+    """``_normal`` plus separator collapse: "/", " / ", " | " (any spacing) → "/".
+
+    "AA - East  / Total", "AA - East/Total" and "AA - East | Total" all compare equal.
+    Python-only helper for the orchestrator's combo pick (not in Deno).
+    """
+    return _SEP_RE.sub("/", _normal(value))
 
 
 def _filter_text(value: Any) -> str | None:

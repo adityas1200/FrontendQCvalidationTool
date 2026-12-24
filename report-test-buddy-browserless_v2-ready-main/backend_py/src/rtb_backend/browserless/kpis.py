@@ -160,15 +160,40 @@ def looks_like_locator_junk(v: Any) -> bool:
     return s.startswith("aria-") or s == "via" or "locator" in s or "row-grid" in s
 
 
+_DATE_ONLY_RE = re.compile(r"^[\d\s/.\-]+$")
+
+# Bookkeeping keys every template combo row carries (mstr-*-template.ts). A dict
+# holding any of them is a combo ROW, never a KPI value.
+COMBO_ROW_MARKERS = frozenset(
+    {"requested_filters", "filter_verification", "filters_applied", "combo_id"}
+)
+
+
+def is_combo_row(v: Any) -> bool:
+    return isinstance(v, dict) and any(m in v for m in COMBO_ROW_MARKERS)
+
+
 def looks_like_combo_label(k: str) -> bool:
+    """Filter-combination label used as a map key — never a KPI name.
+
+    Keep IDENTICAL to FE ``looksLikeFilterLabelKpi`` (src/lib/kpi-values.ts); shared
+    cases live in src/lib/combo-label-cases.json (parity-tested on both sides).
+    """
     raw = str(k or "").strip()
     if not raw:
         return False
-    if re.search(r" / ", raw) or re.match(r"^combo[_ ]?\d+", raw, re.I) or re.match(r"^filter #\d+", raw, re.I):
+    if re.match(r"^combo[_ ]?\d+", raw, re.I) or re.match(r"^filter #\d+", raw, re.I):
         return True
-    # Pipe-joined filter chips (reference_match), e.g. "Total | Total | All | Latest Week | Total".
-    # Keep aligned with FE looksLikeFilterLabelKpi — these are not KPI names.
-    if len(re.findall(r" \| ", raw)) >= 2:
+    # Slash-joined filter labels with any spacing: "AA - East / Total",
+    # "AA - East  / Total", "AA - East /Total/…", "Total/Total/Total/QTD/All/Total".
+    # A slash with whitespace on either side, or 2+ slashes unless the key is date-only.
+    if re.search(r"\s/|/\s", raw):
+        return True
+    if raw.count("/") >= 2 and not _DATE_ONLY_RE.match(raw):
+        return True
+    # Pipe-joined filter chips (reference_match), any spacing:
+    # "Total | Total | All | Latest Week | Total", "Total|Total|All".
+    if raw.count("|") >= 2:
         return True
     # Multi-segment filter path labels from trend scripts
     # (e.g. ": Total : Prostate : Xofigo : Total : YTD").
@@ -188,6 +213,9 @@ def unwrap_kpi_leaf(v: Any) -> Any:
     if isinstance(v, list):
         return v if v else None
     if not isinstance(v, dict):
+        return None
+    if is_combo_row(v):
+        # A whole combo row is never one KPI's value (it leaked under label keys).
         return None
     if "value" in v:
         inner = unwrap_kpi_leaf(v.get("value"))
@@ -224,18 +252,23 @@ def extract_kpis_from_block(block: Any) -> dict[str, Any]:
             continue
         if is_kpi_noise_key(str(k)):
             continue
-        if isinstance(v, dict) and not isinstance(v, list) and (
+        # A label-keyed block, a "null"/"undefined" key (missing combo_id from
+        # reference extracts) or any template combo row (whatever its key format)
+        # contributes its KPIs, never itself as a dict-valued KPI leaf.
+        combo_block = isinstance(v, dict) and (
             looks_like_combo_label(str(k))
             or str(k) in ("null", "undefined")
-            or extract_kpis_from_block(v)
+            or is_combo_row(v)
+        )
+        if isinstance(v, dict) and not isinstance(v, list) and (
+            combo_block or extract_kpis_from_block(v)
         ):
             nested = extract_kpis_from_block(v)
-            # "null"/"undefined" = missing combo_id from reference extracts.
-            if nested and (
-                looks_like_combo_label(str(k)) or str(k) in ("null", "undefined")
-            ):
+            if nested and combo_block:
                 out.update(nested)
                 continue
+        if combo_block:
+            continue
         leaf = unwrap_kpi_leaf(v)
         if leaf is not None and not looks_like_combo_label(str(k)):
             out[str(k)] = leaf
