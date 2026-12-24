@@ -437,7 +437,14 @@ def report_kpi_labels(kpi_config: Any) -> list[str]:
     return []
 
 
-def comparison_kpi_labels(assertion_spec: Any, report_labels: Sequence[str]) -> list[str]:
+def comparison_kpi_selection(
+    assertion_spec: Any, report_labels: Sequence[str]
+) -> tuple[list[str], str]:
+    """Return comparison labels plus their configuration source.
+
+    ``report_fallback`` is deliberately distinguishable from scenario-owned labels:
+    only report fallback may later exclude KPIs that no successful script row exposes.
+    """
     spec = assertion_spec if isinstance(assertion_spec, dict) else {}
     kpis = spec.get("kpis")
     if isinstance(kpis, list):
@@ -457,13 +464,19 @@ def comparison_kpi_labels(assertion_spec: Any, report_labels: Sequence[str]) -> 
         configured = []
     tol = spec.get("kpi_tolerances")
     tolerance_kpis = list(tol.keys()) if isinstance(tol, dict) else []
+    source = "scenario" if tolerance_kpis or configured else "report_fallback"
     preferred = tolerance_kpis or configured or list(report_labels)
     out: list[str] = []
     for label in preferred:
         s = _js_string(label).strip() if label is not None else ""
         if s and not s.startswith("__") and s not in out:
             out.append(s)
-    return out
+    return out, source
+
+
+def comparison_kpi_labels(assertion_spec: Any, report_labels: Sequence[str]) -> list[str]:
+    """Compatibility wrapper for callers that do not need scope-source metadata."""
+    return comparison_kpi_selection(assertion_spec, report_labels)[0]
 
 
 def kpi_aliases(assertion_spec: Any) -> dict[str, str]:

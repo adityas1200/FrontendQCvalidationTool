@@ -407,8 +407,9 @@ def claim_next_job(db: Session, *, worker_id: str) -> dict[str, Any] | None:
     }
 
 
-def heartbeat_job(db: Session, job_id: UUID | str, *, worker_id: str) -> None:
-    db.execute(
+def heartbeat_job(db: Session, job_id: UUID | str, *, worker_id: str) -> bool:
+    """Refresh one owned running job and report whether ownership still matched."""
+    result = db.execute(
         text(
             """
             UPDATE public.worker_jobs
@@ -420,6 +421,26 @@ def heartbeat_job(db: Session, job_id: UUID | str, *, worker_id: str) -> None:
         ),
         {"id": str(job_id), "w": worker_id},
     )
+    return result.rowcount == 1
+
+
+def heartbeat_job_detached(job_id: UUID | str, *, worker_id: str) -> bool:
+    """Bounded heartbeat transaction isolated from handler/result transactions."""
+    from rtb_backend.db import session_scope
+
+    db = session_scope()
+    try:
+        # A blocked heartbeat must become an observable failure before its lease expires.
+        db.execute(text("SET LOCAL lock_timeout = '5s'"))
+        db.execute(text("SET LOCAL statement_timeout = '10s'"))
+        owned = heartbeat_job(db, job_id, worker_id=worker_id)
+        db.commit()
+        return owned
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
 
 def update_job_progress(
@@ -444,6 +465,62 @@ def update_job_progress(
         ),
         {"prog": json_dumps(progress or {}), "id": str(job_id), "w": worker_id},
     )
+
+
+def update_job_progress_detached(
+    job_id: UUID | str,
+    *,
+    worker_id: str,
+    progress: dict[str, Any],
+) -> bool:
+    """Best-effort bounded progress patch outside a handler's result transaction."""
+    from rtb_backend.db import session_scope
+
+    db = session_scope()
+    try:
+        db.execute(text("SET LOCAL lock_timeout = '5s'"))
+        db.execute(text("SET LOCAL statement_timeout = '10s'"))
+        update_job_progress(db, job_id, worker_id=worker_id, progress=progress)
+        db.commit()
+        return True
+    except Exception:
+        db.rollback()
+        _log.exception("progress_update_failed job_id=%s worker_id=%s", job_id, worker_id)
+        return False
+    finally:
+        db.close()
+
+
+def update_job_run_detached(job_id: UUID | str, *, run_id: UUID | str) -> bool:
+    """Best-effort bounded run link after the result transaction has committed.
+
+    ``worker_jobs.run_id`` references ``runs.id`` with ON DELETE SET NULL, so this
+    helper runs only after the main transaction made the referenced run durable.
+    """
+    from rtb_backend.db import session_scope
+
+    db = session_scope()
+    try:
+        db.execute(text("SET LOCAL lock_timeout = '5s'"))
+        db.execute(text("SET LOCAL statement_timeout = '10s'"))
+        db.execute(
+            text(
+                """
+                UPDATE public.worker_jobs
+                SET run_id = CAST(:rid AS uuid)
+                WHERE id = CAST(:jid AS uuid)
+                """
+            ),
+            {"rid": str(run_id), "jid": str(job_id)},
+        )
+        db.commit()
+        return True
+    except Exception:
+        db.rollback()
+        _log.exception("job_run_link_failed job_id=%s run_id=%s", job_id, run_id)
+        return False
+    finally:
+        db.close()
 
 
 def complete_job(
@@ -501,23 +578,41 @@ def reclaim_stale_jobs(
     rows = db.execute(
         text(
             """
-            UPDATE public.worker_jobs
+            WITH stale AS (
+              SELECT id, run_id, kind, payload, locked_by, heartbeat_at,
+                     EXTRACT(EPOCH FROM (now() - heartbeat_at)) AS heartbeat_age_s
+              FROM public.worker_jobs
+              WHERE status = 'running'
+                AND (
+                  heartbeat_at IS NULL
+                  OR heartbeat_at < CAST(:cutoff AS timestamptz)
+                )
+              FOR UPDATE
+            )
+            UPDATE public.worker_jobs j
             SET status = 'failed_interrupted',
                 error_code = 'worker_lost',
                 finished_at = now(),
                 updated_at = now(),
                 locked_by = NULL
-            WHERE status = 'running'
-              AND (
-                heartbeat_at IS NULL
-                OR heartbeat_at < CAST(:cutoff AS timestamptz)
-              )
-            RETURNING id, run_id, kind, payload
+            FROM stale s
+            WHERE j.id = s.id
+            RETURNING j.id, s.run_id, s.kind, s.payload, s.locked_by,
+                      s.heartbeat_at, s.heartbeat_age_s
             """
         ),
         {"cutoff": cutoff.isoformat()},
     ).mappings().all()
     n = len(rows)
+    for r in rows:
+        _log.warning(
+            "worker_reclaim job_id=%s kind=%s locked_by=%s heartbeat_at=%s heartbeat_age_s=%s error_code=worker_lost",
+            r["id"],
+            r["kind"],
+            r["locked_by"],
+            r["heartbeat_at"],
+            None if r["heartbeat_age_s"] is None else round(float(r["heartbeat_age_s"]), 1),
+        )
     # C2: a reaped orchestrate_scenario child never returns through its handler, so
     # the zero-row safety net must run here (Deno buildUnexecutedRows, browserless_timeout).
     reaped_children = [

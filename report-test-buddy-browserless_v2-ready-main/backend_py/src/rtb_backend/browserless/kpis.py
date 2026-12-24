@@ -120,6 +120,7 @@ KPI_META_KEYS = frozenset(
         "grain_selection",
         "kpis_read",
         "script_version",
+        "next_combo_start",
         "details_read",
         "selected_physician",
         "screen_filter_labels",

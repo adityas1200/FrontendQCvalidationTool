@@ -12,6 +12,7 @@ import json
 import logging
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
@@ -51,15 +52,21 @@ from rtb_backend.jobs.playwright_runtime import (
     _resolve_creds_and_url,
 )
 from rtb_backend.jobs import playwright_runtime as pw
-from rtb_backend.jobs.service import heartbeat_job, run_gate_for_job, update_job_progress
+from rtb_backend.jobs.service import (
+    heartbeat_job_detached,
+    run_gate_for_job,
+    update_job_progress_detached,
+)
 from rtb_backend.script_gen.extraction_outcome import classify_runtime_payload
 from rtb_backend.jobs.warehouse_sql import run_warehouse_sql
 from rtb_backend.scenarios.filters_service import list_filter_matrix
 from rtb_backend.scenarios.script_service import REF_CODE_KEY, pick_canonical_script
 from rtb_backend.orchestrate.warehouse_parity import (
     build_where,
-    comparison_kpi_labels,
+    MISSING,
+    comparison_kpi_selection,
     kpi_aliases,
+    resolve_configured_kpi,
     kpi_empty_error,
     kpi_not_found_error,
     kpi_returned_keys,
@@ -323,7 +330,7 @@ def _strip_noise(vals: dict[str, Any] | None) -> dict[str, Any]:
         k: v
         for k, v in vals.items()
         if not str(k).startswith("__")
-        and k not in ("results_by_id", "error", "ok")
+        and k not in ("results_by_id", "next_combo_start", "error", "ok")
         and (
             k in keep_trend
             or str(k).startswith("Trend check")
@@ -350,6 +357,18 @@ def _merge_trend_siblings(vals: dict[str, Any], block: dict[str, Any]) -> dict[s
 
 
 COMBO_NOT_FOUND = "combo_not_found_in_payload"
+_PAYLOAD_SHAPE_DEPTH = 4
+_PAYLOAD_SHAPE_KEY_MAX = 80
+_PAYLOAD_SHAPE_SKIP_RE = re.compile(r"(?:screenshot|base64|\bb64\b|image|wrapped|code|password|token)", re.I)
+_PAYLOAD_SHAPE_KEYS = frozenset(
+    {
+        "extracted", "result", "results", "results_by_id", "data", "kpis", "values",
+        "ok", "error", "filter_verification", "requested_filters", "filters_applied",
+        "filters_confirmed", "next_combo_start", "timings", "navigation", "diagnostics",
+        "tableData", "tabledata", "execution", "status", "message",
+    }
+)
+_PAYLOAD_SHAPE_MAPS = frozenset({"results", "results_by_id"})
 
 # Per-row bookkeeping the templates (mstr-*-template.ts) and generated scripts put
 # next to the KPIs on a combo row. Never KPI values.
@@ -359,6 +378,7 @@ _ROW_BOOKKEEPING = frozenset(
         "combination_id",
         "requested_filters",
         "filters_applied",
+        "filters_confirmed",
         "filter_verification",
         "ok",
         "error",
@@ -387,11 +407,57 @@ class ComboPick:
     ``values``: KPI map for this combo only. ``error``: the combo could not be
     located (``combo_not_found_in_payload``). ``row_error``: the script reported
     ``ok:false`` / ``error`` on this combo's own row (e.g. ``FILTER_DRIFT``).
+    ``candidates`` holds row labels/IDs only, never returned values.
     """
 
     values: dict[str, Any]
     error: str | None = None
     row_error: str | None = None
+    candidates: list[str] | None = None
+
+
+def payload_shape(value: Any, *, depth: int = 0, structural_key: str | None = None) -> Any:
+    """Privacy-safe Browserless structure: allowlisted paths, positions, and types only."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, (int, float)):
+        return "num"
+    if isinstance(value, str):
+        return "str"
+    if isinstance(value, list):
+        return f"list[{len(value)}]"
+    if not isinstance(value, dict):
+        return type(value).__name__
+    if depth >= _PAYLOAD_SHAPE_DEPTH:
+        return "dict"
+    out: dict[str, Any] = {}
+    for key, item in value.items():
+        raw = str(key)
+        if _PAYLOAD_SHAPE_SKIP_RE.search(raw):
+            continue
+        if raw in _PAYLOAD_SHAPE_KEYS:
+            safe_key = raw
+        elif structural_key in _PAYLOAD_SHAPE_MAPS:
+            # Result-map keys can be physician names, emails, labels, or IDs.
+            safe_key = f"row[{len([k for k in out if k.startswith('row[')])}]"
+        else:
+            # Dynamic payload keys are never diagnostic-safe, even if their values are not shown.
+            continue
+        out[safe_key] = payload_shape(item, depth=depth + 1, structural_key=raw)
+    return out
+
+
+def _payload_row_positions(by_id: dict[str, Any], results: dict[str, Any]) -> list[str]:
+    rows = _distinct_rows(by_id, results)
+    return [f"row[{index}]" for index, _ in enumerate(rows[:20])]
+
+
+def _combo_not_found_message(pick: ComboPick) -> str:
+    rows = list(pick.candidates or [])
+    suffix = f"; payload rows [{', '.join(rows)}]" if rows else ""
+    return f"{COMBO_NOT_FOUND}{suffix}"
 
 
 def _result_maps(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -412,37 +478,106 @@ def _result_maps(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any
     return by_id, results
 
 
+def _filter_value(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        for key in ("observed", "verified", "actual", "selected", "value", "option"):
+            if value.get(key) is not None:
+                return _filter_value(value[key])
+        return None
+    return " ".join(str(value).strip().split()).lower() or None
+
+
+def _filter_map(filters: Any) -> dict[str, str] | None:
+    if not isinstance(filters, dict) or not filters:
+        return None
+    out: dict[str, str] = {}
+    for key, value in filters.items():
+        normalized = _filter_value(value)
+        if normalized is None:
+            return None
+        out[" ".join(str(key).strip().split()).lower()] = normalized
+    return out
+
+
+def _label_tokens(value: Any) -> Counter[str] | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    tokens = [" ".join(part.strip().split()).lower() for part in re.split(r"\s*[/|]\s*", raw)]
+    return Counter(token for token in tokens if token) or None
+
+
+def _distinct_rows(by_id: dict[str, Any], results: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    seen: set[int] = set()
+    rows: list[tuple[str, dict[str, Any]]] = []
+    for mapping in (by_id, results):
+        for key, row in mapping.items():
+            if isinstance(row, dict) and id(row) not in seen:
+                seen.add(id(row))
+                rows.append((str(key), row))
+    return rows
+
+
+def _one_row(matches: list[dict[str, Any]]) -> dict[str, Any] | None:
+    distinct = {id(row): row for row in matches}
+    return next(iter(distinct.values())) if len(distinct) == 1 else None
+
+
 def _find_combo_row(
     by_id: dict[str, Any], results: dict[str, Any], combo: dict[str, Any]
 ) -> dict[str, Any] | None:
-    """Exact id first, then normalised label; accept only a single distinct row."""
+    """Find one row by id, named filter map, or unique order-free label tokens."""
     cid = combo.get("id")
+    rows = _distinct_rows(by_id, results)
+    wanted_filters = _filter_map(combo.get("filters"))
     if cid is not None:
         hit = by_id.get(str(cid))
         if isinstance(hit, dict):
-            return hit
-        rows = {
-            id(row): row
-            for row in (*by_id.values(), *results.values())
-            if isinstance(row, dict)
-            and row.get("combo_id") is not None
-            and str(row.get("combo_id")) == str(cid)
-        }
-        if len(rows) == 1:
-            return next(iter(rows.values()))
-        if len(rows) > 1:
+            hit_filters = _filter_map(hit.get("requested_filters") or hit.get("filters_applied"))
+            if wanted_filters is None or hit_filters is None or hit_filters == wanted_filters:
+                return hit
             return None
+        match = _one_row(
+            [row for _, row in rows if str(row.get("combo_id") or "") == str(cid)]
+        )
+        if match is not None:
+            match_filters = _filter_map(match.get("requested_filters") or match.get("filters_applied"))
+            if wanted_filters is None or match_filters is None or match_filters == wanted_filters:
+                return match
+            return None
+
+    if wanted_filters is not None:
+        row_filter_maps = [
+            _filter_map(row.get("requested_filters") or row.get("filters_applied"))
+            for _, row in rows
+        ]
+        filter_matches = [
+            row
+            for (_, row), row_filters in zip(rows, row_filter_maps)
+            if row_filters == wanted_filters
+        ]
+        match = _one_row(filter_matches)
+        if match is not None:
+            return match
+        # Named filters are authoritative. If any script row provides them but none
+        # match, token order/multiset similarity must not override the contradiction.
+        if any(row_filters is not None for row_filters in row_filter_maps):
+            return None
+
     label = combo.get("label")
     want = normal_combo_label(label) if label is not None else ""
-    if not want:
-        return None
-    rows = {
-        id(row): row
-        for m in (results, by_id)
-        for key, row in m.items()
-        if isinstance(row, dict) and normal_combo_label(key) == want
-    }
-    return next(iter(rows.values())) if len(rows) == 1 else None
+    if want:
+        direct = _one_row([row for key, row in rows if normal_combo_label(key) == want])
+        if direct is not None:
+            return direct
+        tokens = _label_tokens(label)
+        if tokens is not None:
+            multiset = _one_row([row for key, row in rows if _label_tokens(key) == tokens])
+            if multiset is not None:
+                return multiset
+    return None
 
 
 def _row_values(block: dict[str, Any]) -> dict[str, Any]:
@@ -464,27 +599,66 @@ def _row_error(block: dict[str, Any]) -> str | None:
         return str(err)[:300]
     if block.get("ok") is False:
         return "combo_row_failed"
+    verification = block.get("filter_verification")
+    if isinstance(verification, dict):
+        if verification.get("ok") is False:
+            return str(verification.get("error") or "FILTER_DRIFT")[:300]
+        if verification.get("error"):
+            return str(verification["error"])[:300]
     return None
 
 
+def _singleton_nested_blocks(value: Any, labels: list[str], *, depth: int = 0) -> list[dict[str, Any]]:
+    if depth >= _PAYLOAD_SHAPE_DEPTH or not isinstance(value, dict):
+        return []
+    out: list[dict[str, Any]] = []
+    values = _row_values(value)
+    if labels and any(resolve_configured_kpi(values, label, {})[0] is not MISSING for label in labels):
+        out.append(value)
+    for key, child in value.items():
+        if _PAYLOAD_SHAPE_SKIP_RE.search(str(key)):
+            continue
+        if isinstance(child, dict):
+            out.extend(_singleton_nested_blocks(child, labels, depth=depth + 1))
+    return out
+
+
 def pick_combo_result(
-    payload: dict[str, Any] | None, combo: dict[str, Any], *, n_combos: int
+    payload: dict[str, Any] | None,
+    combo: dict[str, Any],
+    *,
+    n_combos: int,
+    configured_labels: list[str] | None = None,
 ) -> ComboPick:
-    """Map one combo back to the Browserless output (Python-only; see
-    docs/PROPOSED_FOR_MAYANK.md). With more than one combo the whole payload is
-    NEVER flattened: a combo that cannot be located gets ``combo_not_found_in_payload``.
-    A single combo / the ``{"id": None}`` placeholder keeps the flat fallback so
-    scripts that ignore ``__filterCombinations`` still work."""
+    """Map one combo back to one script row; never merge multiple combo rows."""
     if not payload:
-        return ComboPick({})
+        return ComboPick({}, COMBO_NOT_FOUND, None, [])
     by_id, results = _result_maps(payload)
+    candidates = _payload_row_positions(by_id, results)
     row = _find_combo_row(by_id, results, combo)
     if row is not None:
-        return ComboPick(_row_values(row), None, _row_error(row))
-    if n_combos > 1:
-        return ComboPick({}, COMBO_NOT_FOUND, None)
-    flat = extract_kpis_from_run(payload) or {}
-    return ComboPick(_strip_noise(flat))
+        return ComboPick(_row_values(row), None, _row_error(row), candidates)
+    if n_combos == 1:
+        singleton = _one_row([row for _, row in _distinct_rows(by_id, results)])
+        if singleton is not None:
+            wanted_filters = _filter_map(combo.get("filters"))
+            row_filters = _filter_map(singleton.get("requested_filters") or singleton.get("filters_applied"))
+            # A configured filter combination needs matching row-level evidence.
+            if wanted_filters is None or row_filters == wanted_filters:
+                return ComboPick(_row_values(singleton), None, _row_error(singleton), candidates)
+        nested = _one_row(_singleton_nested_blocks(payload, configured_labels or []))
+        if nested is not None:
+            wanted_filters = _filter_map(combo.get("filters"))
+            nested_filters = _filter_map(nested.get("requested_filters") or nested.get("filters_applied"))
+            if wanted_filters is None or nested_filters == wanted_filters:
+                return ComboPick(_row_values(nested), None, _row_error(nested), candidates)
+        # A genuinely flat one-combo payload is safe: there are no candidate rows
+        # to merge. Never use this fallback when results/results_by_id exists.
+        if not by_id and not results:
+            flat = _strip_noise(extract_kpis_from_run(payload) or {})
+            if flat:
+                return ComboPick(flat, None, None, candidates)
+    return ComboPick({}, COMBO_NOT_FOUND, None, candidates)
 
 
 def _pick_combo_kpis(
@@ -492,6 +666,76 @@ def _pick_combo_kpis(
 ) -> dict[str, Any]:
     """Values-only view of ``pick_combo_result`` (display rows on scrape failure)."""
     return pick_combo_result(payload, combo, n_combos=n_combos).values
+
+
+def report_fallback_kpi_scope(
+    labels: list[str],
+    picks: list[ComboPick],
+    *,
+    aliases: dict[str, str],
+) -> tuple[list[str], list[str], bool]:
+    """Return (in_scope, out_of_scope, has_successful_row) for report fallback.
+
+    A row reporting any row-level execution/filter error supplies no scope evidence.
+    A resolved null still proves the metric belongs to this scenario and must later be
+    evaluated as ``kpi_empty_or_not_found`` rather than silently excluded.
+    """
+    successful = [p.values for p in picks if not p.error and not p.row_error]
+    if not successful:
+        return [], [], False
+    in_scope = [
+        label
+        for label in labels
+        if any(resolve_configured_kpi(values, label, aliases)[0] is not MISSING for values in successful)
+    ]
+    out_of_scope = [label for label in labels if label not in in_scope]
+    return in_scope, out_of_scope, True
+
+
+def configured_kpi_states(
+    labels: list[str],
+    values: dict[str, Any],
+    *,
+    aliases: dict[str, str],
+) -> list[dict[str, Any]]:
+    """Projection provenance indexed by configured-KPI position, never label/value text."""
+    states: list[dict[str, Any]] = []
+    for index, label in enumerate(labels):
+        raw, _ = resolve_configured_kpi(values, label, aliases)
+        if raw is MISSING:
+            state = "missing"
+        elif raw is None:
+            state = "explicit_null"
+        elif isinstance(raw, str) and not raw.strip():
+            state = "blank"
+        else:
+            state = "populated"
+        states.append({"index": index, "state": state})
+    return states
+
+
+def attach_payload_shape_diagnostic(
+    diff: dict[str, Any] | None,
+    *,
+    main_payload: dict[str, Any] | None,
+    reference_payload: dict[str, Any] | None,
+    main_kpi_states: list[dict[str, Any]],
+    reference_kpi_states: list[dict[str, Any]] | None,
+    run_id: str,
+    scenario_id: str,
+) -> dict[str, Any]:
+    """Attach safe structural/projection evidence without payload values or dynamic labels."""
+    out = dict(diff or {})
+    out["payload_shape"] = {
+        "main": payload_shape(main_payload or {}),
+        "reference": payload_shape(reference_payload or {}) if reference_payload is not None else None,
+    }
+    out["configured_kpi_states"] = {
+        "main": main_kpi_states,
+        "reference": reference_kpi_states,
+    }
+    _log.info("payload_shape run_id=%s scenario_id=%s", run_id, scenario_id)
+    return out
 
 
 def _scrape_failed(payload: dict[str, Any] | None) -> bool:
@@ -665,8 +909,8 @@ def handle_orchestrate_report_exec(job: dict) -> tuple[str, str | None, str | No
             return "cancelled", None, gate
 
         if job_id:
-            heartbeat_job(db, job_id, worker_id=worker_id)
-            update_job_progress(db, job_id, worker_id=worker_id, progress={"phase": "expand"})
+            heartbeat_job_detached(job_id, worker_id=worker_id)
+            update_job_progress_detached(job_id, worker_id=worker_id, progress={"phase": "expand"})
 
         conflict = find_active_run_conflict(
             db,
@@ -874,7 +1118,12 @@ def _build_expected_for_combo(
     """
     label = combo.get("label")
     if ref_payload is not None or scen_type == "reference_match":
-        pick = pick_combo_result(ref_payload, combo, n_combos=n_combos)
+        pick = pick_combo_result(
+            ref_payload,
+            combo,
+            n_combos=n_combos,
+            configured_labels=list(comparison_labels or []),
+        )
         raw_expected = pick.values
         if expected_keys_out is not None:
             expected_keys_out.extend(kpi_returned_keys(raw_expected))
@@ -893,6 +1142,9 @@ def _build_expected_for_combo(
             "ok": (ref_payload or {}).get("ok", True) is not False and not pick_error,
             "error": top_error or pick_error,
             "ran_without_filters": False,
+            "configured_kpi_states": configured_kpi_states(
+                list(comparison_labels or []), raw_expected, aliases=aliases or {}
+            ),
         }
         if not top_error and pick_error:
             sql_meta["failure_category"] = (
@@ -1239,7 +1491,7 @@ def _handle_orchestrate_scenario_inner(job: dict) -> tuple[str, str | None, str 
             return "cancelled", None, gate
 
         if job_id:
-            heartbeat_job(db, job_id, worker_id=worker_id)
+            heartbeat_job_detached(job_id, worker_id=worker_id)
 
         meta = _scenario_meta(db, scenario_id)
         crit = meta.get("criticality") or "medium"
@@ -1334,14 +1586,13 @@ def _handle_orchestrate_scenario_inner(job: dict) -> tuple[str, str | None, str 
             sql_tpl = str(meta["default_sql_template_id"])
         # Deno index.ts:1390-1396, 1483-1520 — key map + comparison KPI labels.
         key_map = _key_map_for_report(db, meta.get("report_id"))
-        cmp_labels = comparison_kpi_labels(
+        cmp_labels, kpi_scope_source = comparison_kpi_selection(
             _assertion_spec(script),
             report_kpi_labels(_report_kpi_config(db, meta.get("report_id"))),
         )
         cmp_aliases = kpi_aliases(_assertion_spec(script))
 
-        update_job_progress(
-            db,
+        update_job_progress_detached(
             job_id,
             worker_id=worker_id,
             progress={"phase": "login_blocked" if blocked else "browserless"},
@@ -1435,9 +1686,9 @@ def _handle_orchestrate_scenario_inner(job: dict) -> tuple[str, str | None, str 
             return "cancelled", None, gate
 
         if job_id:
-            heartbeat_job(db, job_id, worker_id=worker_id)
-            update_job_progress(
-                db, job_id, worker_id=worker_id, progress={"phase": "compare"}
+            heartbeat_job_detached(job_id, worker_id=worker_id)
+            update_job_progress_detached(
+                job_id, worker_id=worker_id, progress={"phase": "compare"}
             )
 
         shot_key = None
@@ -1511,16 +1762,74 @@ def _handle_orchestrate_scenario_inner(job: dict) -> tuple[str, str | None, str 
         # Deno persists a fresh actualMap projected onto configured comparison labels;
         # never persist every incidental key from the raw browser scrape.
         n_combos = len(combos)
+        main_picks = [
+            pick_combo_result(
+                main_payload,
+                c,
+                n_combos=n_combos,
+                configured_labels=cmp_labels,
+            )
+            for c in combos
+        ]
+        main_picks_by_id = {str(c.get("id")): pick for c, pick in zip(combos, main_picks)}
+        scoped_labels = list(cmp_labels)
+        out_of_scope: list[str] = []
+        has_scope_evidence = False
+        if kpi_scope_source == "report_fallback":
+            scoped_labels, out_of_scope, has_scope_evidence = report_fallback_kpi_scope(
+                cmp_labels,
+                main_picks,
+                aliases=cmp_aliases,
+            )
+            _log.info(
+                "kpi_scope source=report_fallback in_scope=%s out_of_scope=%s scenario_id=%s run_id=%s",
+                len(scoped_labels),
+                out_of_scope,
+                scenario_id,
+                run_id,
+            )
 
         def _one(c: dict[str, Any]) -> dict[str, Any]:
             # Python-only: read THIS combo's row; never merge other combos' values.
-            main_pick = pick_combo_result(main_payload, c, n_combos=n_combos)
+            main_pick = main_picks_by_id[str(c.get("id"))]
             raw_scraped = main_pick.values
+            if (
+                kpi_scope_source == "report_fallback"
+                and has_scope_evidence
+                and not scoped_labels
+                and not main_pick.error
+                and not main_pick.row_error
+            ):
+                return {
+                    "combo": c,
+                    "status": "fail",
+                    "expected_vals": {},
+                    "actual_vals": {},
+                    "sql_meta": {"source": "none", "ok": True},
+                    "sql_row": None,
+                    "diff": attach_payload_shape_diagnostic(
+                        {
+                            "failure_category": "no_kpis_in_scope",
+                            "error": "no_kpis_in_scope",
+                            "kpi_scope_source": "report_fallback",
+                            "kpis_out_of_scope": out_of_scope,
+                        },
+                        main_payload=main_payload,
+                        reference_payload=ref_payload,
+                        main_kpi_states=[],
+                        reference_kpi_states=None,
+                        run_id=run_id,
+                        scenario_id=scenario_id,
+                    ),
+                    "source": "none",
+                    "actual_error": None,
+                    "expected_error": None,
+                }
             actual_missing: list[str] = []
             expected_missing: list[str] = []
             expected_keys: list[str] = []
             actual_vals = project_actual_for_comparison(
-                comparison_labels=cmp_labels,
+                comparison_labels=scoped_labels,
                 scraped=raw_scraped,
                 aliases=cmp_aliases,
                 missing_out=actual_missing,
@@ -1533,7 +1842,7 @@ def _handle_orchestrate_scenario_inner(job: dict) -> tuple[str, str | None, str 
                 ref_payload=ref_payload if need_ref else None,
                 key_map=key_map,
                 has_combos=has_combos,
-                comparison_labels=cmp_labels,
+                comparison_labels=scoped_labels,
                 aliases=cmp_aliases,
                 scraped=actual_vals,
                 expected_missing_out=expected_missing,
@@ -1586,6 +1895,7 @@ def _handle_orchestrate_scenario_inner(job: dict) -> tuple[str, str | None, str 
             # Set the category first: apply_kpi_not_found keeps an existing one.
             pick_category = None
             if main_pick.error:
+                actual_error = _combo_not_found_message(main_pick)
                 pick_category = COMBO_NOT_FOUND
             elif main_pick.row_error:
                 pick_category = "scrape_failed"
@@ -1607,10 +1917,34 @@ def _handle_orchestrate_scenario_inner(job: dict) -> tuple[str, str | None, str 
                 actual_keys=kpi_returned_keys(raw_scraped),
                 expected_missing=expected_missing,
                 expected_keys=expected_keys,
-                comparison_labels=cmp_labels,
+                comparison_labels=scoped_labels,
                 actual_vals=actual_vals,
                 expected_vals=expected_vals,
             )
+            if kpi_scope_source == "report_fallback" and out_of_scope:
+                diff_map = dict(diff_map or {})
+                diff_map["kpi_scope_source"] = "report_fallback"
+                diff_map["kpis_out_of_scope"] = out_of_scope
+            failure_category = str((diff_map or {}).get("failure_category") or "")
+            if failure_category in {
+                "kpi_not_found",
+                "kpi_empty_or_not_found",
+                "no_kpis_in_scope",
+                COMBO_NOT_FOUND,
+            }:
+                diff_map = attach_payload_shape_diagnostic(
+                    diff_map,
+                    main_payload=main_payload,
+                    reference_payload=ref_payload,
+                    main_kpi_states=configured_kpi_states(
+                        scoped_labels, raw_scraped, aliases=cmp_aliases
+                    ),
+                    reference_kpi_states=sql_meta.get("configured_kpi_states")
+                    if isinstance(sql_meta.get("configured_kpi_states"), list)
+                    else None,
+                    run_id=run_id,
+                    scenario_id=scenario_id,
+                )
             return {
                 "combo": c,
                 "status": status,

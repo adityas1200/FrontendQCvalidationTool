@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import socket
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -20,10 +21,21 @@ from rtb_backend.jobs.service import (
     reclaim_stale_jobs,
     update_job_progress,
 )
-from rtb_backend.jobs.worker import run_worker_once
+from rtb_backend.jobs.worker import HeartbeatThread, run_worker_once
 from tests.helpers import insert_user, login
 
 CSRF = {"X-RTB-Request": "1"}
+
+
+def _local_test_postgres_available() -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", 55432), timeout=0.25):
+            return True
+    except OSError:
+        return False
+
+
+HAS_LOCAL_TEST_POSTGRES = _local_test_postgres_available()
 
 
 def _sa(url: str):
@@ -416,6 +428,38 @@ def test_deleted_run_mid_job_cancels_without_recreate(database_url, app_client):
         assert resurrected is None
     finally:
         db.close()
+
+
+@pytest.mark.timeout(15)
+@pytest.mark.skipif(not HAS_LOCAL_TEST_POSTGRES, reason="local test Postgres is unavailable")
+def test_heartbeat_lock_timeout_is_bounded(database_url, app_client, caplog):
+    """A held job-row update fails the detached heartbeat in about five seconds."""
+    uid = insert_user(database_url, email="hb-lock@example.com", password="UserPassword!!!!!")
+    db = get_session_factory_safe()
+    try:
+        jid = enqueue_job(db, kind="ping", payload={}, created_by=uid)
+        db.commit()
+        assert claim_next_job(db, worker_id="w-lock") is not None
+        db.commit()
+    finally:
+        db.close()
+
+    holder = get_session_factory_safe()
+    holder.execute(
+        text("UPDATE public.worker_jobs SET progress = '{\"phase\": \"held\"}'::jsonb WHERE id = CAST(:id AS uuid)"),
+        {"id": str(jid)},
+    )
+    try:
+        hb = HeartbeatThread(job_id=jid, worker_id="w-lock", interval_s=1)
+        started = time.monotonic()
+        with caplog.at_level("ERROR", logger="rtb.worker"):
+            hb._attempt()
+        elapsed = time.monotonic() - started
+        assert 4.0 <= elapsed < 8.0
+        assert f"heartbeat_failed job_id={jid}" in caplog.text
+    finally:
+        holder.rollback()
+        holder.close()
 
 
 def test_heartbeat_independent_of_blocking_handler(database_url, app_client):

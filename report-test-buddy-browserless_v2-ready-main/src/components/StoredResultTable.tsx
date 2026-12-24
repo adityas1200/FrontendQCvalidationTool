@@ -157,6 +157,11 @@ export function StoredResultTable({
         <span className="text-muted-foreground">Overall Status:</span>
         {badge(derived.status)}
       </div>
+      {Array.isArray(diff?.kpis_out_of_scope) && diff.kpis_out_of_scope.length > 0 && (
+        <div className="text-xs text-muted-foreground">
+          Not in scope for this scenario: {diff.kpis_out_of_scope.join(", ")}
+        </div>
+      )}
       <div className="border border-border rounded overflow-hidden bg-background">
         <table className="w-full text-xs">
           <thead className="bg-secondary/40 text-muted-foreground">

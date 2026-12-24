@@ -27,9 +27,11 @@ from rtb_backend.jobs.combo_match import normal_combo_label
 from rtb_backend.jobs.orchestrate_exec import (
     COMBO_NOT_FOUND,
     _build_expected_for_combo,
+    attach_payload_shape_diagnostic,
     _compare_with_op,
     apply_kpi_not_found,
     pick_combo_result,
+    report_fallback_kpi_scope,
 )
 from rtb_backend.orchestrate.warehouse_parity import (
     kpi_suffix_candidate,
@@ -87,8 +89,11 @@ def test_pick_row_level_kpis_two_combos():
 
 
 def test_row_bookkeeping_never_becomes_a_kpi():
-    vals = pick_combo_result(two_combo_payload(10, 20), COMBOS[0], n_combos=2).values
-    for k in ("combo_id", "requested_filters", "filters_applied", "filter_verification"):
+    payload = two_combo_payload(10, 20)
+    row_data = payload["extracted"]["result"]["results_by_id"]["c1"]
+    row_data["filters_confirmed"] = True
+    vals = pick_combo_result(payload, COMBOS[0], n_combos=2).values
+    for k in ("combo_id", "requested_filters", "filters_applied", "filters_confirmed", "filter_verification"):
         assert k not in vals
 
 
@@ -100,11 +105,181 @@ def test_multi_combo_not_found_never_flattens():
 
 
 def test_multi_combo_flat_script_output_is_combo_not_found():
-    """A script that ignores __filterCombinations used to give every combo the same
-    values; with >1 combo that is now an explicit error, not a silent copy."""
+    """A script that ignores __filterCombinations never supplies values to every combo."""
     payload = wrapped({"Blink TRx": 10})
     pick = pick_combo_result(payload, COMBOS[0], n_combos=2)
     assert pick.error == COMBO_NOT_FOUND
+
+
+def test_single_placeholder_uses_exactly_one_nested_result_block():
+    payload = wrapped(
+        {
+            "next_combo_start": 1,
+            "results": {
+                "Refresh & Data Dates": row(
+                    None,
+                    {},
+                    **{
+                        "Sales (NBRx)": "10",
+                        "Call Activity WE": "12/20/2026",
+                        "Sales (TRx & NRx)": "20",
+                    },
+                )
+            },
+        }
+    )
+    pick = pick_combo_result(
+        payload,
+        {"id": None, "label": None, "filters": {}},
+        n_combos=1,
+        configured_labels=["Sales (NBRx)", "Call Activity WE", "Sales (TRx & NRx)"],
+    )
+    assert pick.error is None
+    assert pick.values == {
+        "Sales (NBRx)": "10",
+        "Call Activity WE": "12/20/2026",
+        "Sales (TRx & NRx)": "20",
+    }
+    assert "next_combo_start" not in pick.values
+
+
+def test_individual_and_brand_picker_return_identical_scenario_kpis():
+    configured = ["Sales (NBRx)", "Call Activity WE", "Sales (TRx & NRx)"]
+    values = {
+        "Sales (NBRx)": "10",
+        "Call Activity WE": "12/20/2026",
+        "Sales (TRx & NRx)": "20",
+    }
+    combo = {"id": None, "label": None, "filters": {}}
+    individual = pick_combo_result(wrapped(values), combo, n_combos=1, configured_labels=configured)
+    brand = pick_combo_result(
+        wrapped({"next_combo_start": 1, "results": {"Refresh": row(None, {}, **values)}}),
+        combo,
+        n_combos=1,
+        configured_labels=configured,
+    )
+    assert individual.error is None and brand.error is None
+    assert individual.values == brand.values == values
+
+
+def test_exact_combo_id_rejects_contradictory_applied_filters():
+    tool = {"id": "c1", "label": "Total", "filters": {"Region": "East"}}
+    payload = wrapped(
+        {
+            "results_by_id": {
+                "c1": row("c1", {"Region": "West"}, **{"Blink TRx": 5})
+            }
+        }
+    )
+    pick = pick_combo_result(payload, tool, n_combos=2, configured_labels=["Blink TRx"])
+    assert pick.error == COMBO_NOT_FOUND
+
+
+def test_singleton_with_configured_filters_rejects_contradictory_row():
+    tool = {"id": None, "label": "East", "filters": {"Region": "East"}}
+    payload = wrapped({"results": {"only": row(None, {"Region": "West"}, **{"Blink TRx": 5})}})
+    pick = pick_combo_result(payload, tool, n_combos=1, configured_labels=["Blink TRx"])
+    assert pick.error == COMBO_NOT_FOUND
+
+
+def test_filter_maps_match_order_swapped_combo_labels():
+    tool = {
+        "id": "tool-id",
+        "label": "Total | Total | Total | All | QTD | Total",
+        "filters": {"Area": "Total", "Region": "Total", "Type": "All", "Period": "QTD"},
+    }
+    payload = wrapped(
+        {
+            "results": {
+                "Total/Total/Total/QTD/All/Total": row(
+                    None,
+                    {"Period": "QTD", "Type": "All", "Region": "Total", "Area": "Total"},
+                    **{"Blink TRx": 5},
+                )
+            }
+        }
+    )
+    pick = pick_combo_result(payload, tool, n_combos=2, configured_labels=["Blink TRx"])
+    assert pick.error is None
+    assert pick.values == {"Blink TRx": 5}
+
+
+def test_named_filter_contradiction_blocks_token_multiset_match():
+    tool = {"id": None, "label": "Total | All | QTD", "filters": {"Region": "All", "Period": "QTD"}}
+    payload = wrapped(
+        {
+            "results": {
+                "Total/QTD/All": row(
+                    None,
+                    {"Region": "QTD", "Period": "All"},
+                    **{"Blink TRx": 5},
+                )
+            }
+        }
+    )
+    pick = pick_combo_result(payload, tool, n_combos=2, configured_labels=["Blink TRx"])
+    assert pick.error == COMBO_NOT_FOUND
+
+
+def test_token_multiset_match_requires_exactly_one_row():
+    tool = {"id": None, "label": "Total | All | QTD", "filters": {}}
+    payload = wrapped(
+        {
+            "results": {
+                "Total/QTD/All": row(None, {}, **{"Blink TRx": 5}),
+                "All/Total/QTD": row(None, {}, **{"Blink TRx": 6}),
+            }
+        }
+    )
+    pick = pick_combo_result(payload, tool, n_combos=2, configured_labels=["Blink TRx"])
+    assert pick.error == COMBO_NOT_FOUND
+    assert set(pick.candidates or []) == {"row[0]", "row[1]"}
+
+
+def test_single_ambiguous_payload_is_combo_not_found_with_labels_only():
+    payload = wrapped(
+        {
+            "results": {
+                "other-a": row(None, {}, **{"Secret KPI": "SECRET-VALUE"}),
+                "other-b": row(None, {}, **{"Secret KPI": "SECOND-SECRET"}),
+            }
+        }
+    )
+    pick = pick_combo_result(
+        payload,
+        {"id": None, "label": None, "filters": {}},
+        n_combos=1,
+        configured_labels=["Wanted KPI"],
+    )
+    assert pick.error == COMBO_NOT_FOUND
+    assert pick.values == {}
+    assert set(pick.candidates or []) == {"row[0]", "row[1]"}
+    assert "SECRET-VALUE" not in str(pick.candidates)
+
+
+def test_payload_shape_and_kpi_states_never_expose_values_or_dynamic_keys(caplog):
+    payload = {
+        "token": "super-secret",
+        "results": {"Dr Jane Smith <jane@example.test>": {"Blink TRx": 17, "nested": ["hidden", 2]}},
+        "screenshot_b64": "very-secret-image",
+    }
+    with caplog.at_level("INFO", logger="rtb.jobs.orchestrate_exec"):
+        diff = attach_payload_shape_diagnostic(
+            {"failure_category": COMBO_NOT_FOUND},
+            main_payload=payload,
+            reference_payload=None,
+            main_kpi_states=[{"index": 0, "state": "missing"}],
+            reference_kpi_states=None,
+            run_id="run-1",
+            scenario_id="scenario-1",
+        )
+    shape = diff["payload_shape"]
+    assert shape == {"main": {"results": {"row[0]": {}}}, "reference": None}
+    assert diff["configured_kpi_states"] == {"main": [{"index": 0, "state": "missing"}], "reference": None}
+    leaked = str(diff)
+    for secret in ("17", "hidden", "super-secret", "Jane", "jane@example.test", "very-secret-image"):
+        assert secret not in leaked
+    assert "payload_shape run_id=run-1 scenario_id=scenario-1" in caplog.text
 
 
 # --- 2. matching: exact id, then normalised label, single match only ---------------

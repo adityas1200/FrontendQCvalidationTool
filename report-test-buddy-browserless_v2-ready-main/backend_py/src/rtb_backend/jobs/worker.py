@@ -24,6 +24,7 @@ from rtb_backend.jobs.service import (
     claim_next_job,
     complete_job,
     heartbeat_job,
+    heartbeat_job_detached,
     purge_old_jobs,
     reclaim_stale_jobs,
     run_gate_for_job,
@@ -89,8 +90,11 @@ def handle_job_skeleton(job: dict) -> tuple[str, str | None, str | None]:
     return "failed", None, "unknown_job_kind"
 
 
+HEARTBEAT_STALLED_SECONDS = 60.0
+
+
 class HeartbeatThread:
-    """Independent heartbeat so a blocking handler cannot starve the lease (N1)."""
+    """Independent bounded heartbeat so a blocking handler cannot starve the lease."""
 
     def __init__(
         self,
@@ -98,10 +102,16 @@ class HeartbeatThread:
         job_id: UUID | str,
         worker_id: str,
         interval_s: float,
+        clock: Callable[[], float] = time.monotonic,
+        beat: Callable[..., bool] = heartbeat_job_detached,
     ) -> None:
         self.job_id = job_id
         self.worker_id = worker_id
         self.interval_s = max(0.05, float(interval_s))
+        self._clock = clock
+        self._beat = beat
+        self._last_success_at = clock()
+        self._stalled = False
         self._stop = threading.Event()
         self._thread = threading.Thread(
             target=self._loop,
@@ -116,20 +126,46 @@ class HeartbeatThread:
         self._stop.set()
         self._thread.join(timeout=max(2.0, self.interval_s * 3))
 
+    def _attempt(self) -> None:
+        now = self._clock()
+        try:
+            owned = self._beat(self.job_id, worker_id=self.worker_id)
+            if not owned:
+                _log.warning(
+                    "heartbeat_ownership_lost job_id=%s worker_id=%s",
+                    self.job_id,
+                    self.worker_id,
+                )
+                self._log_stalled_if_needed(now)
+                return
+            age = now - self._last_success_at
+            self._last_success_at = now
+            if self._stalled:
+                _log.info(
+                    "heartbeat_recovered job_id=%s worker_id=%s age_s=%.1f",
+                    self.job_id,
+                    self.worker_id,
+                    age,
+                )
+                self._stalled = False
+        except Exception:
+            _log.exception("heartbeat_failed job_id=%s", self.job_id)
+            self._log_stalled_if_needed(now)
+
+    def _log_stalled_if_needed(self, now: float) -> None:
+        age = now - self._last_success_at
+        if age >= HEARTBEAT_STALLED_SECONDS and not self._stalled:
+            _log.warning(
+                "heartbeat_stalled job_id=%s worker_id=%s age_s=%.1f",
+                self.job_id,
+                self.worker_id,
+                age,
+            )
+            self._stalled = True
+
     def _loop(self) -> None:
         while not self._stop.wait(self.interval_s):
-            db = session_scope()
-            try:
-                heartbeat_job(db, self.job_id, worker_id=self.worker_id)
-                db.commit()
-            except Exception:
-                _log.exception("heartbeat_failed job_id=%s", self.job_id)
-                try:
-                    db.rollback()
-                except Exception:
-                    pass
-            finally:
-                db.close()
+            self._attempt()
 
 
 def run_worker_once(

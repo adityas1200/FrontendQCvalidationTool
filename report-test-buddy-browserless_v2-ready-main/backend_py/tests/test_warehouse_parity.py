@@ -17,6 +17,7 @@ from rtb_backend.jobs.worker import run_worker_once
 from rtb_backend.orchestrate.warehouse_parity import (
     build_where,
     comparison_kpi_labels,
+    comparison_kpi_selection,
     map_sql_to_expected,
     project_actual_for_comparison,
     preserve_configured_scalar,
@@ -115,6 +116,11 @@ def test_labels_fall_back_to_scraped_keys_and_tolerances_win():
     assert comparison_kpi_labels(spec, ["Report"]) == ["New"]
     assert comparison_kpi_labels({"kpis": [{"label": "L"}, "__x"]}, []) == ["L"]
     assert comparison_kpi_labels({}, ["R1", "R1"]) == ["R1"]
+    assert comparison_kpi_selection({"kpis": ["Scenario KPI"]}, ["Report KPI"]) == (
+        ["Scenario KPI"],
+        "scenario",
+    )
+    assert comparison_kpi_selection({}, ["Report KPI"]) == (["Report KPI"], "report_fallback")
 
 
 def test_actual_projection_matches_deno_configured_and_empty_label_paths():

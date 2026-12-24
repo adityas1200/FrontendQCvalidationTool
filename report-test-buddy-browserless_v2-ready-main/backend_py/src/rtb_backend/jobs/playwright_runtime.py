@@ -27,7 +27,8 @@ from rtb_backend.jobs.service import (
     PLAYWRIGHT_JOB_KIND,
     enqueue_job,
     is_job_cancel_requested,
-    update_job_progress,
+    update_job_progress_detached,
+    update_job_run_detached,
 )
 
 _log = logging.getLogger("rtb.jobs.playwright")
@@ -390,7 +391,7 @@ def handle_playwright_runtime(job: dict) -> tuple[str, str | None, str | None]:
         if time.monotonic() > hard_deadline:
             return "failed", None, "job_hard_cap"
 
-        update_job_progress(db, job_id, worker_id=worker_id, progress=_cap_progress(progress))
+        update_job_progress_detached(job_id, worker_id=worker_id, progress=_cap_progress(progress))
         db.commit()
 
         code = _load_script_body(db, scenario_id, target, artifact_id)
@@ -400,7 +401,7 @@ def handle_playwright_runtime(job: dict) -> tuple[str, str | None, str | None]:
         wrapped = prepare_wrapped_script(code, creds, report_url, filters)
         # Never log wrapped/code
         progress["phase"] = "browserless"
-        update_job_progress(db, job_id, worker_id=worker_id, progress=_cap_progress(progress))
+        update_job_progress_detached(job_id, worker_id=worker_id, progress=_cap_progress(progress))
         db.commit()
     except ApiError as e:
         stop_watch.set()
@@ -450,7 +451,11 @@ def handle_playwright_runtime(job: dict) -> tuple[str, str | None, str | None]:
                 _cap_progress(progress),
                 password=password_for_mask or None,
             )
-            update_job_progress(db, job_id, worker_id=worker_id, progress=safe if isinstance(safe, dict) else progress)
+            update_job_progress_detached(
+                job_id,
+                worker_id=worker_id,
+                progress=safe if isinstance(safe, dict) else progress,
+            )
             db.commit()
         finally:
             db.close()
@@ -491,8 +496,10 @@ def handle_playwright_runtime(job: dict) -> tuple[str, str | None, str | None]:
                 _cap_progress(progress),
                 password=password_for_mask or None,
             )
-            update_job_progress(
-                db, job_id, worker_id=worker_id, progress=safe if isinstance(safe, dict) else progress
+            update_job_progress_detached(
+                job_id,
+                worker_id=worker_id,
+                progress=safe if isinstance(safe, dict) else progress,
             )
             db.commit()
         finally:
@@ -555,18 +562,6 @@ def handle_playwright_runtime(job: dict) -> tuple[str, str | None, str | None]:
                 criticality=crit,
                 screenshot_png=png,
             )
-            if run_id_out:
-                db.execute(
-                    text(
-                        """
-                        UPDATE public.worker_jobs
-                        SET run_id = CAST(:rid AS uuid)
-                        WHERE id = CAST(:jid AS uuid)
-                        """
-                    ),
-                    {"rid": run_id_out, "jid": str(job_id)},
-                )
-
         progress.update(
             {
                 "phase": "done",
@@ -587,8 +582,11 @@ def handle_playwright_runtime(job: dict) -> tuple[str, str | None, str | None]:
         safe = mask_browserless_payload(capped, password=password_for_mask or None)
         if not isinstance(safe, dict):
             safe = capped
-        update_job_progress(db, job_id, worker_id=worker_id, progress=safe)
         db.commit()
+        if run_id_out:
+            # The result transaction is now durable; update the queue row separately.
+            update_job_run_detached(job_id, run_id=run_id_out)
+        update_job_progress_detached(job_id, worker_id=worker_id, progress=safe)
     except Exception:
         _log.exception("playwright_persist_failed job=%s", job_id)
         try:
